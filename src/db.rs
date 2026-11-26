@@ -64,6 +64,13 @@ CREATE TABLE deleted_entries (
 ) WITHOUT ROWID;
 ALTER TABLE entries DROP COLUMN last_seen;
 "#,
+    // 7: archiving; the dashboard becomes an inbox of non-archived entries.
+    // Entries already read were hidden from the dashboard, so archive them.
+    r#"
+ALTER TABLE entries ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+UPDATE entries SET archived = 1 WHERE read = 1;
+CREATE INDEX entries_inbox ON entries(archived, published);
+"#,
 ];
 
 pub struct Db {
@@ -124,11 +131,12 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
         content: r.get("content")?,
         read: r.get("read")?,
         starred: r.get("starred")?,
+        archived: r.get("archived")?,
     })
 }
 
 const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.guid, e.title, \
-     e.link, e.author, e.published, e.content, e.read, e.starred \
+     e.link, e.author, e.published, e.content, e.read, e.starred, e.archived \
      FROM entries e JOIN feeds f ON f.id = e.feed_id";
 
 const LIFETIME_READ: &str = "lifetime_read";
@@ -344,11 +352,13 @@ impl Db {
         Ok(inserted)
     }
 
-    /// Delete read, unstarred entries older than `cutoff` (by publish date,
-    /// or fetch date if unknown). Their guids are remembered so that feeds
+    /// Delete archived, unstarred entries older than `cutoff` (by publish
+    /// date, or fetch date if unknown). Entries still on the dashboard are
+    /// left alone. Their guids are remembered so that feeds
     /// still listing them don't bring them back as unread.
     pub fn delete_old_read(&self, cutoff: DateTime<Utc>) -> Result<usize> {
-        const OLD_READ: &str = "read = 1 AND starred = 0 AND COALESCE(published, fetched_at) < ?1";
+        const OLD_READ: &str =
+            "archived = 1 AND starred = 0 AND COALESCE(published, fetched_at) < ?1";
         let cutoff = ts(&cutoff);
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -379,6 +389,15 @@ impl Db {
             "{ENTRY_SELECT} WHERE e.feed_id = ?1 ORDER BY e.published DESC, e.id DESC"
         ))?;
         let rows = stmt.query_map([feed_id], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The dashboard: every entry not archived, read or not.
+    pub fn inbox_entries(&self) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.archived = 0 ORDER BY e.published DESC, e.id DESC"
+        ))?;
+        let rows = stmt.query_map([], entry_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -429,14 +448,33 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Mark an entry read or unread. Marking it unread also un-archives it,
+    /// so it is back on the dashboard.
     pub fn set_read(&self, entry_id: i64, read: bool) -> Result<()> {
         let n = self.conn.execute(
-            "UPDATE entries SET read = ?2 WHERE id = ?1 AND read != ?2",
+            "UPDATE entries SET read = ?2, archived = archived AND ?2 \
+             WHERE id = ?1 AND read != ?2",
             params![entry_id, read],
         )?;
         if read && n > 0 {
             self.bump_counter(LIFETIME_READ, 1)?;
         }
+        Ok(())
+    }
+
+    /// Archive (which also marks read) or un-archive entries.
+    pub fn set_archived(&self, entry_ids: &[i64], archived: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in entry_ids {
+            if archived {
+                self.set_read(id, true)?;
+            }
+            tx.execute(
+                "UPDATE entries SET archived = ?2 WHERE id = ?1",
+                params![id, archived],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -643,7 +681,19 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO entries (feed_id, guid, title, content, fetched_at, read) \
+             VALUES (1, 'r', 'was read', '', '', 1)",
+            [],
+        )
+        .unwrap();
         let db = Db::init(conn).unwrap();
+        let inbox = db.inbox_entries().unwrap();
+        assert_eq!(
+            inbox.len(),
+            1,
+            "entries read before archiving existed are archived"
+        );
         let e = &db.unread_entries().unwrap()[0];
         assert_eq!((e.title.as_str(), e.starred), ("old", false));
         let version: i64 = db
@@ -734,14 +784,21 @@ mod tests {
         db.insert_entries(f.id, &all).unwrap();
         for e in db.unread_entries().unwrap() {
             if e.guid != "unread" {
-                db.set_read(e.id, true).unwrap();
+                db.set_archived(&[e.id], true).unwrap();
             }
             if e.guid == "starred" {
                 db.set_starred(e.id, true).unwrap();
             }
         }
+        // Read but still on the dashboard: kept.
+        let inbox = db.add_feed("u2", "t2").unwrap();
+        db.insert_entries(inbox.id, &[old("in-inbox")]).unwrap();
+        let in_inbox = db.entries_for_feed(inbox.id).unwrap()[0].id;
+        db.set_read(in_inbox, true).unwrap();
+
         let cutoff = now - TimeDelta::days(30);
         assert_eq!(db.delete_old_read(cutoff).unwrap(), 1);
+        assert!(db.entry(in_inbox).unwrap().is_some());
         assert_eq!(db.delete_old_read(cutoff).unwrap(), 0);
         let guids = |db: &Db| {
             let mut v: Vec<_> = db
@@ -756,7 +813,7 @@ mod tests {
         assert_eq!(guids(&db), vec!["recent", "starred", "unread"]);
         assert_eq!(
             db.stats().unwrap().lifetime_read,
-            3,
+            4,
             "lifetime count survives"
         );
 
@@ -787,6 +844,41 @@ mod tests {
             .filter_map(|f| f.folder)
             .collect();
         assert_eq!(folders, vec!["Tech", "Tech", "tech"]);
+    }
+
+    #[test]
+    fn archiving() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(f.id, &[entry("1"), entry("2"), entry("3")])
+            .unwrap();
+        let ids: Vec<_> = db.unread_entries().unwrap().iter().map(|e| e.id).collect();
+
+        db.set_read(ids[0], true).unwrap();
+        assert_eq!(
+            db.inbox_entries().unwrap().len(),
+            3,
+            "read entries stay in the inbox"
+        );
+
+        db.set_archived(&ids[..2], true).unwrap();
+        let inbox = db.inbox_entries().unwrap();
+        assert_eq!(inbox.iter().map(|e| e.id).collect::<Vec<_>>(), vec![ids[2]]);
+        let archived = db.entry(ids[1]).unwrap().unwrap();
+        assert!(archived.archived && archived.read, "archiving marks read");
+        assert_eq!(db.stats().unwrap().lifetime_read, 2, "counted once each");
+
+        db.set_read(ids[1], false).unwrap();
+        let back = db.entry(ids[1]).unwrap().unwrap();
+        assert!(
+            !back.read && !back.archived,
+            "unread means back in the inbox"
+        );
+
+        db.set_archived(&[ids[0]], false).unwrap();
+        let e = db.entry(ids[0]).unwrap().unwrap();
+        assert!(e.read && !e.archived, "un-archiving keeps it read");
+        assert_eq!(db.inbox_entries().unwrap().len(), 3);
     }
 
     #[test]

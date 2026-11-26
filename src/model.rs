@@ -35,6 +35,8 @@ pub struct Entry {
     pub content: String,
     pub read: bool,
     pub starred: bool,
+    /// Done with: hidden from the dashboard. Archived entries are always read.
+    pub archived: bool,
 }
 
 /// An entry as parsed from a feed, before it has been stored.

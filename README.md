@@ -30,6 +30,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
+| `x` / `X`               | archive entry / all in list   |
 | `o`                     | open link in browser          |
 | `/`                     | filter the current list       |
 | `s`                     | search all entries            |
@@ -61,10 +62,21 @@ names (`Enter`, `Esc`, `Tab`, `Space`, `Up`, `PageDown`, `F1`, ...) and
 `Ctrl-` / `Alt-` prefixes. Ctrl-C always quits, and keys inside prompts and
 forms are fixed. The footer and `?` help show the configured keys.
 
+## Dashboard and archiving
+
+The dashboard is an inbox: it shows every entry you haven't archived, with read
+ones dimmed. `x` archives the selected entry (in the reader it archives and
+returns to the list); `X` archives everything the current list shows, after a
+confirmation, so `/` filter first to archive just the matches. Archiving marks
+an entry read, and marking it unread (`m`) puts it back in the inbox. Archived
+entries (`✓`) stay in their feed's list, folder and search, where `x`
+un-archives them.
+
 ## Cleaning up old entries
 
-Set `general.delete_read_after_days` (off by default) to delete read entries
-older than that many days. Starred and unread entries are never deleted. dear
+Set `general.delete_read_after_days` (off by default) to delete archived
+entries older than that many days. Starred entries and anything still on the
+dashboard are never deleted. dear
 remembers which entries it deleted (just the feed and guid), so a feed that
 still lists one doesn't bring it back as unread. Cleanup runs when the TUI
 starts, hourly while it is open, after `dear refresh`, and on demand with

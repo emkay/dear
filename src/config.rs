@@ -34,9 +34,9 @@ pub struct General {
     pub refresh_interval_mins: u64,
     /// HTTP timeout in seconds when fetching feeds.
     pub timeout_secs: u64,
-    /// Delete read entries older than this many days. Starred and unread
-    /// entries are never deleted, and deleted ones are not re-added by later
-    /// refreshes. `0` keeps everything.
+    /// Delete archived entries older than this many days. Starred entries
+    /// and anything still on the dashboard are never deleted, and deleted
+    /// ones are not re-added by later refreshes. `0` keeps everything.
     pub delete_read_after_days: u64,
 }
 

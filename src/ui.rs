@@ -26,7 +26,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.page_size = usize::from(body.height.saturating_sub(2)).max(1);
 
     match app.view().clone() {
-        View::Dashboard => draw_entries(frame, app, body, "Unread", true),
+        View::Dashboard => draw_entries(frame, app, body, "Inbox", true),
         View::Starred => draw_entries(frame, app, body, "Starred", true),
         View::Folder { name } => draw_entries(frame, app, body, &name, true),
         View::Feeds => draw_feeds(frame, app, body),
@@ -49,15 +49,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameFolder { .. } => {}
         Mode::Help => draw_help(frame, app),
-        Mode::ConfirmDelete { title, .. } => {
+        Mode::Confirm { prompt, .. } => {
             let area = centered(frame.area(), 50, 5);
             frame.render_widget(Clear, area);
             frame.render_widget(
-                Paragraph::new(format!(
-                    "Delete \"{title}\" and all its entries?\n\n[y]es / [n]o"
-                ))
-                .wrap(Wrap { trim: true })
-                .block(Block::bordered().title(" Confirm ").red()),
+                Paragraph::new(format!("{prompt}\n\n[y]es / [n]o"))
+                    .wrap(Wrap { trim: true })
+                    .block(Block::bordered().title(" Confirm ").red()),
                 area,
             );
         }
@@ -164,6 +162,7 @@ fn footer_hints(app: &App) -> String {
         View::Dashboard => &[
             (&[Down, Up], "move"),
             (&[Open], "open"),
+            (&[ToggleArchive, ArchiveAll], "archive/all"),
             (&[ToggleRead], "toggle read"),
             (&[Filter], "filter"),
             (&[Search], "search"),
@@ -218,6 +217,7 @@ fn footer_hints(app: &App) -> String {
             (&[NextEntry, PrevEntry], "next/prev"),
             (&[Back], "back"),
             (&[OpenLink], "open link"),
+            (&[ToggleArchive], "archive"),
             (&[ToggleRead], "toggle read"),
             (&[Help], "help"),
         ],
@@ -237,7 +237,11 @@ fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
         .published
         .map(|d| d.format(&app.config.ui.date_format).to_string())
         .unwrap_or_default();
-    let marker = if e.read { "  " } else { "● " };
+    let marker = match (e.read, e.archived) {
+        (false, _) => "● ",
+        (true, false) => "  ",
+        (true, true) => "✓ ",
+    };
     let star = if e.starred { "★ " } else { "  " };
     let mut spans = vec![
         Span::styled(marker, Style::new().cyan()),
@@ -286,7 +290,7 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
             )
         } else {
             format!(
-                "Nothing unread. Press {} to refresh.",
+                "Inbox empty. Press {} to refresh.",
                 app.key_hint(Action::RefreshAll)
             )
         };
@@ -450,6 +454,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
         (&[ToggleRead], "toggle read"),
         (&[MarkAllRead], "mark feed / folder read"),
         (&[ToggleStar], "star / unstar entry"),
+        (&[ToggleArchive, ArchiveAll], "archive entry / all in list"),
         (&[OpenLink], "open link in browser"),
         (&[Filter], "filter this list"),
         (&[Search], "search all entries"),

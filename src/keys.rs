@@ -45,6 +45,9 @@ pub enum Action {
     RefreshAll,
     ToggleRead,
     ToggleStar,
+    /// Archive / un-archive the entry, or archive every entry in the list.
+    ToggleArchive,
+    ArchiveAll,
     /// Collapse / expand the folder under the cursor, or every folder.
     ToggleFold,
     ToggleFoldAll,
@@ -57,7 +60,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order shown in documentation.
-    pub const ALL: [Action; 29] = [
+    pub const ALL: [Action; 31] = [
         Action::Up,
         Action::Down,
         Action::Top,
@@ -80,6 +83,8 @@ impl Action {
         Action::RefreshAll,
         Action::ToggleRead,
         Action::ToggleStar,
+        Action::ToggleArchive,
+        Action::ArchiveAll,
         Action::ToggleFold,
         Action::ToggleFoldAll,
         Action::MarkAllRead,
@@ -115,6 +120,8 @@ impl Action {
             RefreshAll => ("refresh-all", &["R"]),
             ToggleRead => ("toggle-read", &["m"]),
             ToggleStar => ("toggle-star", &["f"]),
+            ToggleArchive => ("toggle-archive", &["x"]),
+            ArchiveAll => ("archive-all", &["X"]),
             ToggleFold => ("toggle-fold", &["z"]),
             ToggleFoldAll => ("toggle-fold-all", &["Z"]),
             MarkAllRead => ("mark-all-read", &["M"]),
@@ -372,7 +379,7 @@ mod tests {
         // Shift is carried by the character, not the modifier.
         let shift_g = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
         assert_eq!(km.action(shift_g), Some(Action::Bottom));
-        assert_eq!(km.action(ev(KeyCode::Char('x'))), None);
+        assert_eq!(km.action(ev(KeyCode::Char('w'))), None);
     }
 
     #[test]

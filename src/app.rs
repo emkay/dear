@@ -18,7 +18,7 @@ use crate::refresh;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
-    /// Unread entries across all feeds.
+    /// Inbox: every entry not yet archived, across all feeds.
     Dashboard,
     /// List of subscribed feeds.
     Feeds,
@@ -114,13 +114,21 @@ pub struct FeedForm {
     pub focus: Field,
 }
 
+/// An action that asks for confirmation first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Confirmable {
+    DeleteFeed { feed_id: i64, title: String },
+    Archive { entry_ids: Vec<i64> },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
     Form(FeedForm),
-    ConfirmDelete {
-        feed_id: i64,
-        title: String,
+    /// Waiting for y/n before running `action`.
+    Confirm {
+        prompt: String,
+        action: Confirmable,
     },
     Help,
     /// Editing `App::filter`; the list narrows as you type.
@@ -284,7 +292,7 @@ impl App {
         self.stats = self.db.stats()?;
         self.feeds = self.db.feed_summaries()?;
         match self.view().clone() {
-            View::Dashboard => self.entries = self.db.unread_entries()?,
+            View::Dashboard => self.entries = self.db.inbox_entries()?,
             View::Starred => self.entries = self.db.starred_entries()?,
             View::Feeds => {}
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
@@ -467,13 +475,9 @@ impl App {
                 }
             }
             Mode::Help => {}
-            Mode::ConfirmDelete { feed_id, title } => {
+            Mode::Confirm { action, .. } => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y')) {
-                    self.db.delete_feed(feed_id)?;
-                    // Drop any views referencing the deleted feed.
-                    let root = self.stack[0].clone();
-                    self.switch_root(root)?;
-                    self.status = Some(format!("deleted {title}"));
+                    self.confirmed(action)?;
                 }
             }
             Mode::Form(form) => self.form_key(key, form)?,
@@ -523,6 +527,24 @@ impl App {
                     self.mode = Mode::Search(query);
                 }
             },
+        }
+        Ok(())
+    }
+
+    fn confirmed(&mut self, action: Confirmable) -> Result<()> {
+        match action {
+            Confirmable::DeleteFeed { feed_id, title } => {
+                self.db.delete_feed(feed_id)?;
+                // Drop any views referencing the deleted feed.
+                let root = self.stack[0].clone();
+                self.switch_root(root)?;
+                self.status = Some(format!("deleted {title}"));
+            }
+            Confirmable::Archive { entry_ids } => {
+                self.db.set_archived(&entry_ids, true)?;
+                self.status = Some(format!("archived {} entries", entry_ids.len()));
+                self.reload()?;
+            }
         }
         Ok(())
     }
@@ -647,9 +669,12 @@ impl App {
                         "to remove a folder, press {edit} and clear its name"
                     ));
                 } else if let Some(feed) = self.current_feed() {
-                    self.mode = Mode::ConfirmDelete {
-                        feed_id: feed.id,
-                        title: feed.title,
+                    self.mode = Mode::Confirm {
+                        prompt: format!("Delete \"{}\" and all its entries?", feed.title),
+                        action: Confirmable::DeleteFeed {
+                            feed_id: feed.id,
+                            title: feed.title,
+                        },
                     };
                 }
             }
@@ -669,9 +694,44 @@ impl App {
                 if let Some(&Entry { id, read, .. }) = self.current_entry() {
                     self.db.set_read(id, !read)?;
                     self.reload()?;
-                    if matches!(self.view(), View::Entries { .. }) {
+                    if !in_reader {
                         self.perform(Action::Down)?;
                     }
+                }
+            }
+            Action::ToggleArchive => {
+                if let Some(&Entry { id, archived, .. }) = self.current_entry() {
+                    self.db.set_archived(&[id], !archived)?;
+                    self.status = Some(if archived { "un-archived" } else { "archived" }.into());
+                    if in_reader {
+                        // Done with this one: back to the list, where the
+                        // cursor lands on the next entry.
+                        self.pop()?;
+                    } else {
+                        self.reload()?;
+                    }
+                }
+            }
+            // Archives exactly what the list shows, so a filter narrows it.
+            Action::ArchiveAll if in_reader || self.current_entry().is_none() => {}
+            Action::ArchiveAll => {
+                let entry_ids: Vec<i64> = self
+                    .entries
+                    .iter()
+                    .filter(|e| !e.archived)
+                    .map(|e| e.id)
+                    .collect();
+                if entry_ids.is_empty() {
+                    self.status = Some("nothing to archive".into());
+                } else {
+                    let unread = self.entries.iter().filter(|e| !e.read).count();
+                    self.mode = Mode::Confirm {
+                        prompt: format!(
+                            "Archive {} entries ({unread} unread) shown in this list?",
+                            entry_ids.len()
+                        ),
+                        action: Confirmable::Archive { entry_ids },
+                    };
                 }
             }
             Action::ToggleStar => {
@@ -957,7 +1017,8 @@ mod tests {
 
         app.handle_key(key('h'));
         assert_eq!(app.view(), &View::Dashboard);
-        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries.len(), 2, "read entries stay on the dashboard");
+        assert!(app.entries[0].read);
         assert_eq!(app.stats.unread, 1);
         assert_eq!(app.stats.lifetime_read, 1);
     }
@@ -1015,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_cursor_stays_after_reading() {
+    fn archiving_from_the_dashboard() {
         let (mut app, feed) = app_with_feed();
         let more = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>c</guid><title>C</title></item></channel></rss>";
@@ -1023,12 +1084,62 @@ mod tests {
         assert_eq!(app.entries.len(), 3);
         app.handle_key(key('j'));
         let next = app.entries[2].id;
-        // Reading entry 1 removes it from the unread list; the cursor should
-        // land on the entry that followed it, not jump to the top.
+
+        // x in the reader archives and goes back; the cursor lands on the
+        // entry that followed it.
         app.handle_key(key('l'));
-        app.handle_key(key('h'));
+        app.handle_key(key('x'));
+        assert_eq!(app.view(), &View::Dashboard);
         assert_eq!(app.entries.len(), 2);
         assert_eq!(app.entries[app.selected].id, next);
+        assert_eq!(app.status.as_deref(), Some("archived"));
+
+        // x in a list archives an unread entry and marks it read.
+        app.handle_key(key('g'));
+        let first = app.entries[0].id;
+        app.handle_key(key('x'));
+        assert_eq!(app.entries.len(), 1);
+        let e = app.db.entry(first).unwrap().unwrap();
+        assert!(e.archived && e.read);
+
+        // Archived entries are still in the feed's list, marked, and can be
+        // brought back with x or by marking them unread.
+        app.handle_key(key('2'));
+        app.handle_key(key('l'));
+        assert_eq!(app.entries.len(), 3);
+        let i = app.entries.iter().position(|e| e.id == first).unwrap();
+        app.selected = i;
+        app.handle_key(key('x'));
+        assert!(!app.db.entry(first).unwrap().unwrap().archived);
+        app.handle_key(key('1'));
+        assert_eq!(app.entries.len(), 2);
+    }
+
+    #[test]
+    fn archive_all_confirms_and_respects_filter() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('/'));
+        type_str(&mut app, "first");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(key('X'));
+        let Mode::Confirm { prompt, .. } = &app.mode else {
+            panic!("expected a confirmation");
+        };
+        assert!(prompt.contains("Archive 1 entries (1 unread)"), "{prompt}");
+        app.handle_key(key('n'));
+        assert_eq!(app.stats.unread, 2, "n cancels");
+
+        app.handle_key(key('X'));
+        app.handle_key(key('y'));
+        app.handle_key(key('h'));
+        assert_eq!(app.entries.len(), 1, "only the filtered entry was archived");
+        assert_eq!(app.entries[0].title, "Second post");
+
+        app.handle_key(key('X'));
+        app.handle_key(key('y'));
+        assert!(app.entries.is_empty());
+        app.handle_key(key('X'));
+        assert_eq!(app.mode, Mode::Normal, "nothing left to archive");
     }
 
     #[test]
@@ -1092,8 +1203,9 @@ mod tests {
     #[test]
     fn search_all_entries() {
         let (mut app, _) = app_with_feed();
-        app.handle_key(key('M'));
-        assert!(app.entries.is_empty(), "everything read");
+        app.handle_key(key('X'));
+        app.handle_key(key('y'));
+        assert!(app.entries.is_empty(), "everything archived");
 
         app.handle_key(key('s'));
         app.handle_key(KeyEvent::from(KeyCode::Enter));
@@ -1438,8 +1550,9 @@ mod tests {
     #[test]
     fn cleanup_respects_config_and_reader() {
         let (mut app, feed) = app_with_feed();
+        app.handle_key(key('X'));
+        app.handle_key(key('y'));
         app.handle_key(key('2'));
-        app.handle_key(key('M'));
         let later = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>other</guid><title>Other</title></item></channel></rss>";
         app.apply_fetch(&feed, parse(later.as_bytes())).unwrap();
