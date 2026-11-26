@@ -56,7 +56,7 @@ enum Command {
         #[arg(long)]
         days: Option<u64>,
     },
-    /// Re-run `[[tags.rules]]` over all stored entries (after editing them)
+    /// Recompute rule and keyword suggestions for all stored entries
     Retag,
     /// Show read / unread counts
     Stats,
@@ -213,11 +213,15 @@ fn main() -> Result<()> {
             }
         }
         Some(Command::Retag) => {
-            if !tagger.has_rules() {
-                println!("no [[tags.rules]] in the config; nothing to do");
+            if !tagger.has_work() {
+                println!("no [[tags.rules]] and keywords are off; nothing to do");
             } else {
-                let n = db.retag(|s| tagger.rule_suggestions(s))?;
-                println!("suggested or applied {n} tags from rules");
+                let (df, docs) = db.rebuild_term_index(dear::keywords::terms)?;
+                let n = db.retag(|s| tagger.retag_suggestions(s, &df, docs))?;
+                println!(
+                    "suggested or applied {n} tags ({docs} entries, {} words)",
+                    df.len()
+                );
             }
         }
         Some(Command::Cleanup { days }) => {

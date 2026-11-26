@@ -120,6 +120,13 @@ CREATE TABLE entry_tags (
 ) WITHOUT ROWID;
 CREATE INDEX entry_tags_tag ON entry_tags(tag_id, state);
 "#,
+    // 11: document frequency of words, for keyword suggestions
+    r#"
+CREATE TABLE term_df (
+    term TEXT PRIMARY KEY,
+    df   INTEGER NOT NULL
+) WITHOUT ROWID;
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -255,6 +262,7 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
      FROM entries e JOIN feeds f ON f.id = e.feed_id";
 
 const LIFETIME_READ: &str = "lifetime_read";
+const KEYWORD_DOCS: &str = "keyword_docs";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -569,19 +577,20 @@ impl Db {
         Ok(())
     }
 
-    /// Re-run `suggest` (the rules) over every stored entry: pending rule
-    /// suggestions are recomputed, accepted and rejected tags are kept.
+    /// Re-run `suggest` (rules and keywords) over every stored entry:
+    /// pending rule and keyword suggestions are recomputed; accepted and
+    /// rejected tags are kept.
     /// Returns how many tags were suggested or applied.
     pub fn retag(&self, suggest: impl Fn(&Subject<'_>) -> Vec<Suggestion>) -> Result<usize> {
         let tx = self.write_tx()?;
         tx.execute(
-            "DELETE FROM entry_tags WHERE state = 'suggested' AND source = 'rule'",
+            "DELETE FROM entry_tags WHERE state = 'suggested' AND source IN ('rule', 'keyword')",
             [],
         )?;
         let mut work = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT e.id, e.feed_id, e.title, e.content, e.link, e.author, f.url, \
+                "SELECT e.id, e.feed_id, e.title, e.content, e.link, e.author, f.url, f.title, \
                    (SELECT group_concat(t.name, char(31)) FROM entry_tags et \
                     JOIN tags t ON t.id = et.tag_id \
                     WHERE et.entry_id = e.id AND et.source = 'category') \
@@ -590,18 +599,19 @@ impl Db {
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let categories: Vec<String> = r
-                    .get::<_, Option<String>>(7)?
+                    .get::<_, Option<String>>(8)?
                     .map(|c| c.split('\u{1f}').map(str::to_string).collect())
                     .unwrap_or_default();
                 let (title, content): (String, String) = (r.get(2)?, r.get(3)?);
                 let (link, author): (Option<String>, Option<String>) = (r.get(4)?, r.get(5)?);
-                let feed_url: String = r.get(6)?;
+                let (feed_url, feed_title): (String, String) = (r.get(6)?, r.get(7)?);
                 let subject = Subject {
                     title: &title,
                     content: &content,
                     link: link.as_deref(),
                     author: author.as_deref(),
                     feed_url: &feed_url,
+                    feed_title: &feed_title,
                     categories: &categories,
                 };
                 let suggestions = suggest(&subject);
@@ -705,8 +715,14 @@ impl Db {
     /// many were new. Existing entries, including their read state, are left
     /// untouched, and entries removed by cleanup are not re-added.
     pub fn insert_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<usize> {
+        Ok(self.insert_new_entries(feed_id, entries)?.len())
+    }
+
+    /// Like `insert_entries`, but returns the indexes (into `entries`) of
+    /// the entries that were new.
+    pub fn insert_new_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<Vec<usize>> {
         let tx = self.write_tx()?;
-        let mut inserted = 0;
+        let mut inserted = Vec::new();
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO entries \
@@ -717,8 +733,8 @@ impl Db {
                  ON CONFLICT (feed_id, guid) DO NOTHING",
             )?;
             let now = ts(&Utc::now());
-            for e in entries {
-                inserted += stmt.execute(params![
+            for (i, e) in entries.iter().enumerate() {
+                let n = stmt.execute(params![
                     feed_id,
                     e.guid,
                     e.title,
@@ -728,10 +744,103 @@ impl Db {
                     e.content,
                     now,
                 ])?;
+                if n > 0 {
+                    inserted.push(i);
+                }
             }
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Count new documents for keyword document frequencies: each distinct
+    /// term of each document adds one.
+    pub fn add_documents<'a>(
+        &self,
+        docs: impl IntoIterator<Item = &'a [(String, u32)]>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO term_df (term, df) VALUES (?1, 1) \
+                 ON CONFLICT (term) DO UPDATE SET df = df + 1",
+            )?;
+            for terms in docs {
+                for (term, _) in terms {
+                    stmt.execute([term])?;
+                }
+                n += 1;
+            }
+        }
+        if n > 0 {
+            tx.execute(
+                "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+                 ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
+                params![KEYWORD_DOCS, n],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Document frequencies of `terms` (absent terms are left out).
+    pub fn term_dfs<'a>(
+        &self,
+        terms: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashMap<String, u32>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT df FROM term_df WHERE term = ?1")?;
+        let mut out = HashMap::new();
+        for term in terms {
+            if let Some(df) = stmt.query_row([term], |r| r.get(0)).optional()? {
+                out.insert(term.to_string(), df);
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many documents the keyword frequencies are over.
+    pub fn keyword_docs(&self) -> Result<u32> {
+        Ok(u32::try_from(self.counter(KEYWORD_DOCS)?).unwrap_or(u32::MAX))
+    }
+
+    /// Recount keyword document frequencies from every stored entry, using
+    /// `terms` to count each one. Returns the frequencies and the number of
+    /// documents (for `dear retag`).
+    pub fn rebuild_term_index(
+        &self,
+        terms: impl Fn(&str, &str) -> Vec<(String, u32)>,
+    ) -> Result<(HashMap<String, u32>, u32)> {
+        let tx = self.write_tx()?;
+        let mut df: HashMap<String, u32> = HashMap::new();
+        let mut docs = 0u32;
+        {
+            let mut stmt = tx.prepare("SELECT title, content FROM entries")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (title, content): (String, String) = (r.get(0)?, r.get(1)?);
+                for (term, _) in terms(&title, &content) {
+                    *df.entry(term).or_default() += 1;
+                }
+                docs += 1;
+            }
+        }
+        tx.execute("DELETE FROM term_df", [])?;
+        {
+            let mut insert = tx.prepare("INSERT INTO term_df (term, df) VALUES (?1, ?2)")?;
+            for (term, n) in &df {
+                insert.execute(params![term, n])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![KEYWORD_DOCS, docs],
+        )?;
+        tx.commit()?;
+        Ok((df, docs))
     }
 
     /// Delete archived, unstarred entries older than `cutoff` (by publish

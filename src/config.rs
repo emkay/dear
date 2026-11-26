@@ -102,6 +102,10 @@ impl Default for Ui {
 pub struct Tags {
     /// Suggest the feed's own `<category>` values as tags.
     pub categories: bool,
+    /// Suggest distinctive words from entries as tags.
+    pub keywords: bool,
+    /// At most this many keyword suggestions per entry (0 turns them off).
+    pub max_keywords: usize,
     pub rules: Vec<TagRule>,
 }
 
@@ -109,6 +113,8 @@ impl Default for Tags {
     fn default() -> Self {
         Self {
             categories: true,
+            keywords: true,
+            max_keywords: 3,
             rules: Vec::new(),
         }
     }
@@ -187,6 +193,9 @@ impl Config {
         }
         if g.timeout_secs == 0 {
             bail!("general.timeout_secs must be at least 1");
+        }
+        if config.tags.max_keywords > 10 {
+            bail!("tags.max_keywords must be at most 10");
         }
         crate::tagging::Tagger::new(&config.tags)?;
         // An invalid strftime specifier would make every date render panic.
@@ -291,6 +300,8 @@ mod tests {
             Config::default().tags.categories,
             "categories on by default"
         );
+        assert!(Config::default().tags.keywords && Config::default().tags.max_keywords == 3);
+        assert!(Config::parse("[tags]\nmax_keywords = 11").is_err());
 
         let err = |toml: &str| Config::parse(toml).unwrap_err().to_string();
         assert!(err("[[tags.rules]]\ntag = \"x\"\npattern = \"(\"").contains("tags.rules[0]"));

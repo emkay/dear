@@ -15,6 +15,7 @@ use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use crate::db::Db;
 use crate::feed::{self, Fetcher, ParsedFeed, Request, Response, Status};
+use crate::keywords;
 use crate::model::Feed;
 use crate::plugin::Registry;
 use crate::tagging::{Subject, Tagger};
@@ -157,9 +158,15 @@ fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
         etag: feed.etag.as_deref(),
         last_modified: feed.last_modified.as_deref(),
     };
-    fetcher
-        .fetch(&request)?
-        .try_map(|bytes, url| feed::parse(&bytes, url))
+    fetcher.fetch(&request)?.try_map(|bytes, url| {
+        let mut parsed = feed::parse(&bytes, url)?;
+        // Counting words is the expensive part of keyword suggestions; do it
+        // here, off the UI thread.
+        for e in &mut parsed.entries {
+            e.terms = keywords::terms(&e.title, &e.content);
+        }
+        Ok(parsed)
+    })
 }
 
 /// What a fetch did to a feed.
@@ -269,18 +276,36 @@ pub fn store(
         } => {
             let mut entries = body.entries;
             plugins.entries_fetched(feed, &mut entries);
-            let new = db.insert_entries(feed.id, &entries)?;
+            let new_entries = db.insert_new_entries(feed.id, &entries)?;
+            let new = new_entries.len();
+            // New entries join the keyword statistics before scoring, so a
+            // word shared by two new entries counts as shared.
+            let keywords = tagger.max_keywords() > 0;
+            if keywords {
+                db.add_documents(new_entries.iter().map(|&i| entries[i].terms.as_slice()))?;
+            }
+            let docs = db.keyword_docs()?;
             // Suggest tags for every listed entry, not just new ones, so
             // entries stored before a rule or category existed catch up.
-            let suggestions: Vec<(&str, Vec<_>)> = entries
-                .iter()
-                .map(|e| {
-                    let mut s = tagger.suggest(&Subject::new(feed, e));
-                    plugins.suggest_tags(feed, e, &mut s);
-                    (e.guid.as_str(), s)
-                })
-                .filter(|(_, s)| !s.is_empty())
-                .collect();
+            // Keywords only for new entries; `dear retag` covers the rest.
+            let mut suggestions: Vec<(&str, Vec<_>)> = Vec::new();
+            for (i, e) in entries.iter().enumerate() {
+                let subject = Subject::new(feed, e);
+                let mut s = tagger.suggest(&subject);
+                plugins.suggest_tags(feed, e, &mut s);
+                if keywords && new_entries.contains(&i) {
+                    let df = db.term_dfs(e.terms.iter().map(|(t, _)| t.as_str()))?;
+                    let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
+                    for k in tagger.keyword_suggestions(&subject, &e.terms, lookup, docs) {
+                        if !s.iter().any(|x| x.tag.eq_ignore_ascii_case(&k.tag)) {
+                            s.push(k);
+                        }
+                    }
+                }
+                if !s.is_empty() {
+                    suggestions.push((e.guid.as_str(), s));
+                }
+            }
             db.suggest_tags(feed.id, &suggestions)?;
             db.record_success(
                 feed.id,
@@ -495,6 +520,8 @@ mod tests {
             <item><guid>2</guid><title>Other</title></item></channel></rss>";
         let config = crate::config::Tags {
             categories: true,
+            keywords: false,
+            max_keywords: 0,
             rules: vec![crate::config::TagRule {
                 tag: "rust".into(),
                 pattern: "(?i)rust".into(),
@@ -518,6 +545,110 @@ mod tests {
             vec!["Programming"],
             "category is suggested"
         );
+    }
+
+    /// RSS with `n` filler items plus two about tokio (sharing the word).
+    fn corpus_rss(n: usize) -> String {
+        let mut items = String::new();
+        for i in 0..n {
+            items.push_str(&format!(
+                "<item><guid>f{i}</guid><title>Filler {i}</title>\
+                 <description>Gardening notes number {i}: soil, water, sun.</description></item>"
+            ));
+        }
+        for g in ["t1", "t2"] {
+            items.push_str(&format!(
+                "<item><guid>{g}</guid><title>Tokio tips</title>\
+                 <description>Tokio runtime and tokio tasks. Example {g}.</description></item>"
+            ));
+        }
+        format!("<rss version=\"2.0\"><channel><title>Weekly Rust</title>{items}</channel></rss>")
+    }
+
+    #[test]
+    fn keywords_are_suggested_once_there_is_a_corpus() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.com/rss", "").unwrap();
+        let rss = corpus_rss(25);
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
+        refresh_feed(
+            &mut db,
+            &fetcher,
+            &Registry::default(),
+            &Tagger::default(),
+            &feed,
+        )
+        .unwrap();
+        assert_eq!(db.keyword_docs().unwrap(), 27);
+        let entries = db.entries_for_feed(feed.id).unwrap();
+        let tokio = entries.iter().find(|e| e.guid == "t1").unwrap();
+        assert_eq!(
+            tokio.suggested,
+            vec!["tokio"],
+            "shared by two entries, frequent in each"
+        );
+        let filler = entries.iter().find(|e| e.guid == "f3").unwrap();
+        assert!(
+            !filler.suggested.contains(&"gardening".to_string()),
+            "in every filler entry: too common"
+        );
+        assert_eq!(
+            db.entry_tags(tokio.id).unwrap()[0].source,
+            crate::model::TagSource::Keyword
+        );
+
+        // Too few entries: no keywords yet.
+        let mut small = Db::open_in_memory().unwrap();
+        let feed = small.add_feed("https://example.com/rss", "").unwrap();
+        let rss = corpus_rss(3);
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
+        refresh_feed(
+            &mut small,
+            &fetcher,
+            &Registry::default(),
+            &Tagger::default(),
+            &feed,
+        )
+        .unwrap();
+        assert!(
+            small
+                .entries_for_feed(feed.id)
+                .unwrap()
+                .iter()
+                .all(|e| e.suggested.is_empty())
+        );
+    }
+
+    #[test]
+    fn retag_backfills_keywords() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.com/rss", "").unwrap();
+        // Store entries with keywords off, then retag with them on.
+        let off = Tagger::new(&crate::config::Tags {
+            keywords: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let rss = corpus_rss(25);
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
+        refresh_feed(&mut db, &fetcher, &Registry::default(), &off, &feed).unwrap();
+        assert_eq!(db.keyword_docs().unwrap(), 0);
+
+        let on = Tagger::default();
+        let (df, docs) = db.rebuild_term_index(keywords::terms).unwrap();
+        assert_eq!((docs, df.get("tokio").copied()), (27, Some(2)));
+        db.retag(|s| on.retag_suggestions(s, &df, docs)).unwrap();
+        let t2 = db
+            .entries_for_feed(feed.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.guid == "t2")
+            .unwrap();
+        assert_eq!(t2.suggested, vec!["tokio"]);
+        assert_eq!(db.keyword_docs().unwrap(), 27, "counter rebuilt too");
     }
 
     #[test]

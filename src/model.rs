@@ -65,6 +65,9 @@ pub struct NewEntry {
     pub content: String,
     /// The feed's own categories for this entry (`<category>`), tidied.
     pub categories: Vec<String>,
+    /// Word counts for keyword suggestions, computed on the fetch worker
+    /// (see `keywords::terms`).
+    pub terms: Vec<(String, u32)>,
 }
 
 /// Where a tag suggestion came from.
@@ -74,6 +77,8 @@ pub enum TagSource {
     Category,
     /// A `[[tags.rules]]` rule from the config.
     Rule,
+    /// A frequent but distinctive word (`[tags] keywords`).
+    Keyword,
     /// A plugin.
     Plugin,
     /// Added by the user.
@@ -85,6 +90,7 @@ impl TagSource {
         match self {
             TagSource::Category => "category",
             TagSource::Rule => "rule",
+            TagSource::Keyword => "keyword",
             TagSource::Plugin => "plugin",
             TagSource::User => "user",
         }
@@ -94,6 +100,7 @@ impl TagSource {
         match s {
             "category" => TagSource::Category,
             "rule" => TagSource::Rule,
+            "keyword" => TagSource::Keyword,
             "plugin" => TagSource::Plugin,
             _ => TagSource::User,
         }

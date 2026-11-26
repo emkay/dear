@@ -29,6 +29,11 @@ enabled = ["strip-tracking", "reading-time"]
 # Suggest each entry's own <category> values as tags (you accept or reject them
 # with `t`).
 categories = true
+# Suggest distinctive words from entries (frequent in the entry, rare across
+# your other entries; English stop words dropped). Starts once 20 entries are
+# stored; `dear retag` backfills older entries.
+keywords = true
+max_keywords = 3
 
 # Rules suggest a tag when a regex matches. `match` picks the fields: title,
 # content (as plain text), link, author, feed (the feed's URL), category.

@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 
 use crate::config::{TagRule, Tags};
+use crate::keywords;
 use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_name};
 
 struct Rule {
@@ -36,6 +37,7 @@ pub struct Subject<'a> {
     pub link: Option<&'a str>,
     pub author: Option<&'a str>,
     pub feed_url: &'a str,
+    pub feed_title: &'a str,
     pub categories: &'a [String],
 }
 
@@ -47,6 +49,7 @@ impl<'a> Subject<'a> {
             link: entry.link.as_deref(),
             author: entry.author.as_deref(),
             feed_url: &feed.url,
+            feed_title: &feed.title,
             categories: &entry.categories,
         }
     }
@@ -54,14 +57,17 @@ impl<'a> Subject<'a> {
 
 pub struct Tagger {
     categories: bool,
+    /// Keyword suggestions per entry; 0 when off.
+    max_keywords: usize,
     rules: Vec<Rule>,
 }
 
 impl Default for Tagger {
-    /// Feed categories on, no rules (the default config).
+    /// The default config: feed categories and keywords on, no rules.
     fn default() -> Self {
         Self {
             categories: true,
+            max_keywords: Tags::default().max_keywords,
             rules: Vec::new(),
         }
     }
@@ -78,13 +84,63 @@ impl Tagger {
             .collect::<Result<_>>()?;
         Ok(Self {
             categories: config.categories,
+            max_keywords: if config.keywords {
+                config.max_keywords
+            } else {
+                0
+            },
             rules,
         })
     }
 
-    /// Whether any rules are configured (`dear retag` has work to do).
-    pub fn has_rules(&self) -> bool {
-        !self.rules.is_empty()
+    /// What `dear retag` recomputes for a stored entry: rule suggestions,
+    /// then keywords (given frequencies over `docs` entries).
+    pub fn retag_suggestions(
+        &self,
+        subject: &Subject<'_>,
+        df: &std::collections::HashMap<String, u32>,
+        docs: u32,
+    ) -> Vec<Suggestion> {
+        let mut out = self.rule_suggestions(subject);
+        if self.max_keywords > 0 {
+            let terms = keywords::terms(subject.title, subject.content);
+            let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
+            for s in self.keyword_suggestions(subject, &terms, lookup, docs) {
+                push(&mut out, &s.tag, s.source, false);
+            }
+        }
+        out
+    }
+
+    /// Keyword suggestions per entry; 0 when they are off.
+    pub fn max_keywords(&self) -> usize {
+        self.max_keywords
+    }
+
+    /// Keyword suggestions for an entry with `terms`, given document
+    /// frequencies. Words in the feed's title are skipped: every post of a
+    /// "Rust Blog" mentioning Rust tells you nothing.
+    pub fn keyword_suggestions(
+        &self,
+        subject: &Subject<'_>,
+        terms: &[(String, u32)],
+        df: impl Fn(&str) -> u32,
+        docs: u32,
+    ) -> Vec<Suggestion> {
+        let exclude: Vec<String> = keywords::words(subject.feed_title).collect();
+        keywords::pick(terms, df, docs, &exclude, self.max_keywords)
+            .into_iter()
+            .map(|tag| Suggestion {
+                tag,
+                source: TagSource::Keyword,
+                accept: false,
+            })
+            .collect()
+    }
+
+    /// Whether `dear retag` has anything to compute.
+    pub fn has_work(&self) -> bool {
+        !self.rules.is_empty() || self.max_keywords > 0
     }
 
     /// Suggestions for an entry: its categories (if enabled) and every rule
@@ -212,6 +268,7 @@ mod tests {
             link: Some("https://example.com/post"),
             author: None,
             feed_url: "https://github.com/rust-lang/rust/releases.atom",
+            feed_title: "Rust releases",
             categories,
         }
     }
@@ -226,6 +283,8 @@ mod tests {
     fn rules_and_categories() {
         let config = Tags {
             categories: true,
+            keywords: false,
+            max_keywords: 0,
             rules: vec![
                 rule("rust", r"(?i)\brust\b", &["title", "content"], false),
                 rule("releases", "/releases", &["feed"], true),
@@ -249,6 +308,8 @@ mod tests {
 
         let off = Tagger::new(&Tags {
             categories: false,
+            keywords: false,
+            max_keywords: 0,
             rules: vec![],
         })
         .unwrap();
@@ -259,6 +320,8 @@ mod tests {
     fn content_is_matched_as_text() {
         let tagger = Tagger::new(&Tags {
             categories: false,
+            keywords: false,
+            max_keywords: 0,
             rules: vec![rule("x", "a & b", &["content"], false)],
         })
         .unwrap();
@@ -269,6 +332,8 @@ mod tests {
         // Markup itself isn't matched.
         let href = Tagger::new(&Tags {
             categories: false,
+            keywords: false,
+            max_keywords: 0,
             rules: vec![rule("x", "href", &["content"], false)],
         })
         .unwrap();

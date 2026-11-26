@@ -9,7 +9,7 @@ cargo run                                  # start the TUI
 cargo run -- add https://blog.rust-lang.org/feed.xml --tag Rust --tag news
 cargo run -- list | refresh | stats | plugins | keys | paths | remove <id>
 cargo run -- cleanup [--days N]            # delete old read entries now
-cargo run -- retag                         # re-run [[tags.rules]] on stored entries
+cargo run -- retag                         # recompute rule and keyword suggestions
 cargo run -- import subscriptions.opml     # OPML from another reader
 cargo run -- export [file.opml]            # OPML to a file, or stdout
 ```
@@ -121,14 +121,17 @@ merges them). `z` collapses or expands a tag (also from one of its feeds) and
 `Z` does all of them; collapsed tags are remembered. `/` matches tag names too.
 
 Entries can have tags of their own too. dear suggests some: the entry's own
-`<category>` values (`[tags] categories`, on by default) and your
-`[[tags.rules]]` (see `config.example.toml`). Suggestions show as `~N` in lists
+`<category>` values (`[tags] categories`, on by default), your
+`[[tags.rules]]` (see `config.example.toml`), and keywords (`[tags] keywords`,
+on by default): words frequent in an entry but rare across your stored
+entries, with common English words and words from the feed's title left out
+(up to `max_keywords`, default 3; they start once 20 entries are stored). Suggestions show as `~N` in lists
 and under the title in the reader; `t` opens the tags panel, where `y` accepts,
 `n` rejects (or removes an accepted tag), `A` accepts all and `a` adds a tag.
 Rejected suggestions are remembered and never come back. Accepted entry tags
 count as tags everywhere: they get a row on the Feeds tab, open like any tag,
 and match `/`. Rules with `accept = true` apply their tag directly; run
-`dear retag` after editing rules. Everything here is offline.
+`dear retag` after editing rules or to give older entries keyword suggestions. Everything here is offline.
 
 OPML import turns folders into tags (a feed nested in several folders gets
 each of them) and reads the `category` attribute; export nests each feed under
@@ -167,6 +170,7 @@ cargo fmt
 - `refresh.rs` – background fetching; DB writes stay on the main thread
 - `plugin.rs` – plugin trait, registry, built-in plugins
 - `tagging.rs` – tag suggestions from feed categories and `[[tags.rules]]`
+- `keywords.rs` – keyword suggestions (stop words, TF-IDF)
 - `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
 - `ui.rs` – rendering; `tui.rs` – event loop
