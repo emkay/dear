@@ -9,6 +9,7 @@ cargo run                                  # start the TUI
 cargo run -- add https://blog.rust-lang.org/feed.xml --tag Rust --tag news
 cargo run -- list | refresh | stats | plugins | keys | paths | remove <id>
 cargo run -- cleanup [--days N]            # delete old read entries now
+cargo run -- retag                         # re-run [[tags.rules]] on stored entries
 cargo run -- import subscriptions.opml     # OPML from another reader
 cargo run -- export [file.opml]            # OPML to a file, or stdout
 ```
@@ -31,6 +32,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
+| `t`                     | entry tags and suggestions    |
 | `x` / `X`               | archive entry / all in list   |
 | `o`                     | open link in browser          |
 | `/`                     | filter the current list       |
@@ -118,6 +120,16 @@ them, and `e` renames it (an empty name removes it; renaming onto another tag
 merges them). `z` collapses or expands a tag (also from one of its feeds) and
 `Z` does all of them; collapsed tags are remembered. `/` matches tag names too.
 
+Entries can have tags of their own too. dear suggests some: the entry's own
+`<category>` values (`[tags] categories`, on by default) and your
+`[[tags.rules]]` (see `config.example.toml`). Suggestions show as `~N` in lists
+and under the title in the reader; `t` opens the tags panel, where `y` accepts,
+`n` rejects (or removes an accepted tag), `A` accepts all and `a` adds a tag.
+Rejected suggestions are remembered and never come back. Accepted entry tags
+count as tags everywhere: they get a row on the Feeds tab, open like any tag,
+and match `/`. Rules with `accept = true` apply their tag directly; run
+`dear retag` after editing rules. Everything here is offline.
+
 OPML import turns folders into tags (a feed nested in several folders gets
 each of them) and reads the `category` attribute; export nests each feed under
 its first tag and lists all its tags in `category`.
@@ -154,6 +166,7 @@ cargo fmt
 - `opml.rs` – OPML import/export
 - `refresh.rs` – background fetching; DB writes stay on the main thread
 - `plugin.rs` – plugin trait, registry, built-in plugins
+- `tagging.rs` – tag suggestions from feed categories and `[[tags.rules]]`
 - `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
 - `ui.rs` – rendering; `tui.rs` – event loop

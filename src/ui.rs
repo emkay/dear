@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
-use crate::app::{Action, App, FeedRow, Field, Mode, View};
+use crate::app::{Action, App, FeedRow, Field, Mode, PanelRow, View};
 use crate::model::Entry;
 
 const HIGHLIGHT: Style = Style::new()
@@ -49,6 +49,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameTag { .. } => {}
         Mode::Help => draw_help(frame, app),
+        Mode::EntryTags { entry_id, selected } => draw_tags_panel(frame, app, *entry_id, *selected),
+        Mode::AddEntryTag { entry_id, .. } => draw_tags_panel(frame, app, *entry_id, usize::MAX),
         Mode::Confirm { prompt, .. } => {
             let area = centered(frame.area(), 50, 5);
             frame.render_widget(Clear, area);
@@ -150,6 +152,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let text = match (&app.mode, &app.status) {
         (Mode::Filter, _) => prompt("/", &app.filter),
         (Mode::Search(q), _) => prompt("search: ", q),
+        (Mode::AddEntryTag { name, .. }, _) => prompt("add tag: ", name),
         (Mode::RenameTag { name, .. }, _) => prompt("rename tag (empty removes): ", name),
         (_, Some(s)) => Line::from(s.clone()).yellow(),
         (_, None) => Line::from(footer_hints(app)).dim(),
@@ -221,6 +224,7 @@ fn footer_hints(app: &App) -> String {
             (&[NextUnread], "next unread"),
             (&[Back], "back"),
             (&[OpenLink], "open link"),
+            (&[EditTags], "tags"),
             (&[ToggleArchive], "archive"),
             (&[ToggleRead], "toggle read"),
             (&[Help], "help"),
@@ -260,6 +264,15 @@ fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
     }
     let title = Span::raw(e.title.as_str());
     spans.push(if e.read { title.dim() } else { title.bold() });
+    for tag in &e.tags {
+        spans.push(Span::styled(format!(" #{tag}"), Style::new().blue()));
+    }
+    if !e.suggested.is_empty() {
+        spans.push(Span::styled(
+            format!(" ~{}", e.suggested.len()),
+            Style::new().dim(),
+        ));
+    }
     ListItem::new(Line::from(spans))
 }
 
@@ -415,6 +428,24 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(link) = &entry.link {
         lines.push(Line::from(link.clone()).blue().underlined());
     }
+    if !entry.tags.is_empty() || !entry.suggested.is_empty() {
+        let mut spans: Vec<Span> = entry
+            .tags
+            .iter()
+            .map(|t| Span::styled(format!("#{t} "), Style::new().blue()))
+            .collect();
+        if !entry.suggested.is_empty() {
+            spans.push(Span::styled(
+                format!(
+                    "suggested: {} ({} to review)",
+                    entry.suggested.join(", "),
+                    app.key_hint(Action::EditTags)
+                ),
+                Style::new().dim(),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
     lines.push(Line::default());
     lines.extend(Text::raw(reader.text.clone()).lines);
 
@@ -438,6 +469,53 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
             .wrap(Wrap { trim: false })
             .scroll((app.scroll, 0))
             .block(Block::new().borders(Borders::LEFT | Borders::RIGHT).dim()),
+        area,
+    );
+}
+
+/// The tags panel: the entry's tags, suggestions and feed tags. `selected`
+/// out of range (while typing a new tag) highlights nothing.
+fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize) {
+    let rows = app.panel_rows(entry_id).unwrap_or_default();
+    let title = app
+        .db
+        .entry(entry_id)
+        .ok()
+        .flatten()
+        .map(|e| e.title)
+        .unwrap_or_default();
+    let mut lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let (mark, style, note) = match row {
+                PanelRow::Tag(_, source) => ("✓", Style::new().blue(), source.as_str()),
+                PanelRow::Suggested(_, source) => ("?", Style::new().yellow(), source.as_str()),
+                PanelRow::Feed(_) => (" ", Style::new().dim(), "feed"),
+            };
+            let line = Line::from(vec![
+                Span::styled(format!(" {mark} {}", row.tag()), style),
+                Span::styled(format!("  ({note})"), Style::new().dim()),
+            ]);
+            if i == selected {
+                line.patch_style(HIGHLIGHT)
+            } else {
+                line
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(" No tags yet.").dim());
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(" y accept  n reject/remove  A accept all  a add  Esc close").dim());
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let area = centered(frame.area(), 60, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(format!(" Tags: {title:.40} "))),
         area,
     );
 }
@@ -469,6 +547,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
         (&[ToggleRead], "toggle read"),
         (&[MarkAllRead], "mark feed / tag read"),
         (&[ToggleStar], "star / unstar entry"),
+        (&[EditTags], "entry tags and suggestions"),
         (&[ToggleArchive, ArchiveAll], "archive entry / all in list"),
         (&[OpenLink], "open link in browser"),
         (&[Filter], "filter this list"),
@@ -616,6 +695,49 @@ mod tests {
 
         app.perform(crate::app::Action::Help).unwrap();
         assert!(screen(&mut app).contains("Keys"));
+        app.mode = Mode::Normal;
+
+        // Tags in the reader, the list and the panel.
+        let id = app.reader.as_ref().unwrap().entry.id;
+        app.db
+            .set_entry_tag(
+                id,
+                "rust",
+                crate::model::TagState::Accepted,
+                crate::model::TagSource::User,
+            )
+            .unwrap();
+        app.db
+            .set_entry_tag(
+                id,
+                "news",
+                crate::model::TagState::Suggested,
+                crate::model::TagSource::Category,
+            )
+            .unwrap();
+        app.reload().unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("#rust"), "{s}");
+        assert!(s.contains("suggested: news (t to review)"), "{s}");
+        app.perform(crate::app::Action::EditTags).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("✓ rust"), "{s}");
+        assert!(s.contains("? news"), "{s}");
+        app.mode = Mode::Normal;
+        app.perform(crate::app::Action::Back).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("#rust ~1"), "{s}");
+        for tag in ["rust", "news"] {
+            app.db
+                .set_entry_tag(
+                    id,
+                    tag,
+                    crate::model::TagState::Rejected,
+                    crate::model::TagSource::User,
+                )
+                .unwrap();
+        }
+        app.perform(crate::app::Action::Open).unwrap();
         app.mode = Mode::Normal;
 
         app.perform(crate::app::Action::GoFeeds).unwrap();

@@ -1,7 +1,7 @@
 //! Application state and key handling, independent of the terminal so it can
 //! be unit tested.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -11,9 +11,10 @@ use crate::config::Config;
 use crate::db::Db;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
-use crate::model::{Entry, Feed, FeedSummary, Stats, parse_tags};
+use crate::model::{Entry, Feed, FeedSummary, Stats, TagSource, TagState, TagSummary, parse_tags};
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult};
+use crate::tagging::Tagger;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
@@ -78,45 +79,64 @@ enum Key {
     Tag(String),
 }
 
-/// The feed list: untagged feeds first, then each tag (alphabetically, ignoring
-/// case) as a header row with its feeds under it. A feed with several tags is
-/// listed under each. The feeds of `collapsed` tags are left out.
-fn feed_rows(feeds: &[FeedSummary], collapsed: &HashSet<String>) -> Vec<FeedRow> {
+/// The feed list: untagged feeds first, then each tag (alphabetically) as a
+/// header row with its feeds under it. A feed with several tags is listed
+/// under each; a tag used only on entries has a row but no feeds. Tag counts
+/// come from `tags` (entries of its feeds plus entries tagged directly).
+/// Collapsed tags hide their feeds unless `filtering`, which also drops tags
+/// that neither match `query` nor have a matching feed.
+fn feed_rows(feeds: &[FeedSummary], tags: &[TagSummary], filtering: Option<&str>) -> Vec<FeedRow> {
     let mut rows: Vec<FeedRow> = feeds
         .iter()
         .filter(|s| s.feed.tags.is_empty())
         .map(|s| FeedRow::Feed(s.clone(), None))
         .collect();
-    let mut by_tag: BTreeMap<String, (&str, Vec<&FeedSummary>)> = BTreeMap::new();
-    for s in feeds {
-        for tag in &s.feed.tags {
-            by_tag
-                .entry(tag.to_lowercase())
-                .or_insert_with(|| (tag, Vec::new()))
-                .1
-                .push(s);
-        }
-    }
-    for (name, members) in by_tag.into_values() {
-        let (unread, total) = members
+    for tag in tags {
+        let members: Vec<&FeedSummary> = feeds
             .iter()
-            .fold((0, 0), |(u, t), f| (u + f.unread, t + f.total));
-        let is_collapsed = collapsed.contains(name);
+            .filter(|s| has_tag(&s.feed, &tag.name))
+            .collect();
+        if let Some(q) = filtering
+            && members.is_empty()
+            && !tag.name.to_lowercase().contains(q)
+        {
+            continue;
+        }
+        let collapsed = tag.collapsed && filtering.is_none();
         rows.push(FeedRow::Tag {
-            name: name.to_string(),
-            unread,
-            total,
-            collapsed: is_collapsed,
+            name: tag.name.clone(),
+            unread: tag.unread,
+            total: tag.total,
+            collapsed,
         });
-        if !is_collapsed {
+        if !collapsed {
             rows.extend(
                 members
                     .into_iter()
-                    .map(|s| FeedRow::Feed(s.clone(), Some(name.to_string()))),
+                    .map(|s| FeedRow::Feed(s.clone(), Some(tag.name.clone()))),
             );
         }
     }
     rows
+}
+
+/// One row of the entry tags panel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelRow {
+    /// On the entry (accepted); can be removed.
+    Tag(String, TagSource),
+    /// Waiting for a decision.
+    Suggested(String, TagSource),
+    /// Comes from the entry's feed; edited with the feed.
+    Feed(String),
+}
+
+impl PanelRow {
+    pub fn tag(&self) -> &str {
+        match self {
+            PanelRow::Tag(t, _) | PanelRow::Suggested(t, _) | PanelRow::Feed(t) => t,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +171,16 @@ pub enum Mode {
     Filter,
     /// Typing a query for a search across all entries.
     Search(String),
+    /// The tags panel for an entry: its tags, suggestions and feed tags.
+    EntryTags {
+        entry_id: i64,
+        selected: usize,
+    },
+    /// Typing a tag to add to an entry (from the tags panel).
+    AddEntryTag {
+        entry_id: i64,
+        name: String,
+    },
     /// Renaming tag `old`; an empty name removes the tag from its feeds.
     RenameTag {
         old: String,
@@ -203,6 +233,7 @@ pub struct App {
     pub plugins: Registry,
     pub config: Config,
     pub keymap: Keymap,
+    pub tagger: Tagger,
     /// Navigation stack; the last element is the current view.
     pub stack: Vec<View>,
     /// For each view below the top, the row its cursor was on, restored when
@@ -239,9 +270,11 @@ pub struct App {
 impl App {
     pub fn new(db: Db, plugins: Registry, config: Config) -> Result<Self> {
         let keymap = Keymap::new(&config.keys).context("invalid [keys] in config")?;
+        let tagger = Tagger::new(&config.tags)?;
         let mut app = Self {
             db,
             plugins,
+            tagger,
             config,
             keymap,
             stack: vec![View::Dashboard],
@@ -345,16 +378,13 @@ impl App {
                 _ => self.entries.retain(|e| {
                     let author = e.author.as_deref().unwrap_or_default();
                     matches(&q, &[&e.title, &e.feed_title, author])
+                        || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 }),
             }
         }
         // While filtering, show every match even inside collapsed tags.
-        let collapsed = if self.filter.is_empty() {
-            self.db.collapsed_tags()?
-        } else {
-            HashSet::new()
-        };
-        self.rows = feed_rows(&self.feeds, &collapsed);
+        let tags = self.db.tag_summaries()?;
+        self.rows = feed_rows(&self.feeds, &tags, (!q.is_empty()).then_some(q.as_str()));
         let found = select.and_then(|key| match (self.view(), key) {
             (View::Feeds, Key::Tag(name)) => self.rows.iter().position(
                 |r| matches!(r, FeedRow::Tag { name: n, .. } if n.eq_ignore_ascii_case(&name)),
@@ -512,6 +542,36 @@ impl App {
                 }
             }
             Mode::Help => {}
+            Mode::EntryTags { entry_id, selected } => {
+                self.tags_panel_key(key, entry_id, selected)?
+            }
+            Mode::AddEntryTag { entry_id, mut name } => match key.code {
+                KeyCode::Esc => {
+                    self.mode = Mode::EntryTags {
+                        entry_id,
+                        selected: 0,
+                    }
+                }
+                KeyCode::Enter => {
+                    if !name.trim().is_empty() {
+                        self.db.set_entry_tag(
+                            entry_id,
+                            &name,
+                            TagState::Accepted,
+                            TagSource::User,
+                        )?;
+                        self.reload()?;
+                    }
+                    self.mode = Mode::EntryTags {
+                        entry_id,
+                        selected: 0,
+                    };
+                }
+                _ => {
+                    edit_line(&mut name, key);
+                    self.mode = Mode::AddEntryTag { entry_id, name };
+                }
+            },
             Mode::Confirm { action, .. } => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y')) {
                     self.confirmed(action)?;
@@ -568,6 +628,87 @@ impl App {
                 }
             },
         }
+        Ok(())
+    }
+
+    /// Rows of the tags panel for `entry_id`: its tags and suggestions
+    /// together by name (so accepting one doesn't move it), then its feed's
+    /// tags.
+    pub fn panel_rows(&self, entry_id: i64) -> Result<Vec<PanelRow>> {
+        let mut rows = Vec::new();
+        for t in self.db.entry_tags(entry_id)? {
+            match t.state {
+                TagState::Accepted => rows.push(PanelRow::Tag(t.tag, t.source)),
+                TagState::Suggested => rows.push(PanelRow::Suggested(t.tag, t.source)),
+                TagState::Rejected => {}
+            }
+        }
+        if let Some(entry) = self.db.entry(entry_id)?
+            && let Some(feed) = self.db.feed(entry.feed_id)?
+        {
+            rows.extend(feed.tags.into_iter().map(PanelRow::Feed));
+        }
+        Ok(rows)
+    }
+
+    /// Keys in the tags panel (fixed, like the other popups): move with
+    /// j/k or arrows, y/Enter accept, n/d reject or remove, A accept all,
+    /// a add, Esc / q / t close.
+    fn tags_panel_key(&mut self, key: KeyEvent, entry_id: i64, selected: usize) -> Result<()> {
+        let rows = self.panel_rows(entry_id)?;
+        let mut selected = selected.min(rows.len().saturating_sub(1));
+        let row = rows.get(selected);
+        let set = |app: &mut Self, tag: &str, state| -> Result<()> {
+            app.db
+                .set_entry_tag(entry_id, tag, state, TagSource::User)?;
+            app.reload()
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 't') => return Ok(()),
+            KeyCode::Char('j') | KeyCode::Down => {
+                selected = (selected + 1).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Char('y') | KeyCode::Enter => {
+                if let Some(PanelRow::Suggested(tag, _)) = row {
+                    set(self, &tag.clone(), TagState::Accepted)?;
+                }
+            }
+            KeyCode::Char('n' | 'd' | 'x') | KeyCode::Delete | KeyCode::Backspace => match row {
+                Some(PanelRow::Suggested(tag, _) | PanelRow::Tag(tag, _)) => {
+                    set(self, &tag.clone(), TagState::Rejected)?;
+                }
+                Some(PanelRow::Feed(_)) => {
+                    let edit = self.key_hint(Action::Edit);
+                    self.status = Some(format!(
+                        "feed tags are edited with the feed ({edit} in Feeds)"
+                    ));
+                }
+                None => {}
+            },
+            KeyCode::Char('A') => {
+                for row in &rows {
+                    if let PanelRow::Suggested(tag, _) = row {
+                        self.db.set_entry_tag(
+                            entry_id,
+                            tag,
+                            TagState::Accepted,
+                            TagSource::User,
+                        )?;
+                    }
+                }
+                self.reload()?;
+            }
+            KeyCode::Char('a') => {
+                self.mode = Mode::AddEntryTag {
+                    entry_id,
+                    name: String::new(),
+                };
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.mode = Mode::EntryTags { entry_id, selected };
         Ok(())
     }
 
@@ -844,6 +985,15 @@ impl App {
             Action::Filter => self.mode = Mode::Filter,
             Action::Search => self.mode = Mode::Search(String::new()),
             Action::Help => self.mode = Mode::Help,
+            Action::EditTags => match self.current_entry() {
+                Some(e) => {
+                    self.mode = Mode::EntryTags {
+                        entry_id: e.id,
+                        selected: 0,
+                    }
+                }
+                None => self.status = Some("select an entry to see its tags".into()),
+            },
         }
         Ok(())
     }
@@ -1013,7 +1163,14 @@ impl App {
     /// background fetch finishes.
     pub fn apply_fetch(&mut self, feed: &Feed, result: FetchResult) -> Result<()> {
         self.in_flight.remove(&feed.id);
-        let report = refresh::store(&mut self.db, &self.plugins, feed, result, Utc::now())?;
+        let report = refresh::store(
+            &mut self.db,
+            &self.plugins,
+            &self.tagger,
+            feed,
+            result,
+            Utc::now(),
+        )?;
         let requested = self.requested.remove(&feed.id);
         // Auto-refreshes only speak up when something happened.
         if let Some(report) = report.filter(|r| requested || r.is_news()) {
@@ -1958,6 +2115,125 @@ mod tests {
             .unwrap();
         app.handle_key(key('r'));
         assert_eq!(app.start_refreshes()[0].id, gone.id);
+    }
+
+    /// One feed whose first entry has suggestions "news" and "rust".
+    fn app_with_suggestions() -> (App, Feed, i64) {
+        let (mut app, feed) = app_with_feed();
+        let id = app.entries[0].id;
+        let s = |tag: &str| crate::model::Suggestion {
+            tag: tag.into(),
+            source: TagSource::Category,
+            accept: false,
+        };
+        app.db
+            .suggest_tags(
+                feed.id,
+                &[(app.entries[0].guid.as_str(), vec![s("rust"), s("news")])],
+            )
+            .unwrap();
+        app.reload().unwrap();
+        (app, feed, id)
+    }
+
+    #[test]
+    fn tags_panel_accept_reject_add() {
+        let (mut app, _, id) = app_with_suggestions();
+        assert_eq!(app.entries[0].suggested, vec!["news", "rust"]);
+        app.handle_key(key('t'));
+        assert!(matches!(app.mode, Mode::EntryTags { .. }));
+        let rows = app.panel_rows(id).unwrap();
+        assert_eq!(
+            rows[0],
+            PanelRow::Suggested("news".into(), TagSource::Category)
+        );
+
+        app.handle_key(key('j'));
+        app.handle_key(key('y')); // accept rust
+        app.handle_key(key('k'));
+        app.handle_key(key('n')); // reject news
+        let e = app.db.entry(id).unwrap().unwrap();
+        assert_eq!(
+            (e.tags.clone(), e.suggested.clone()),
+            (vec!["rust".to_string()], vec![])
+        );
+
+        // Add one by typing.
+        app.handle_key(key('a'));
+        type_str(&mut app, "#async");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(app.mode, Mode::EntryTags { .. }),
+            "back in the panel"
+        );
+        assert_eq!(
+            app.db.entry(id).unwrap().unwrap().tags,
+            vec!["async", "rust"]
+        );
+
+        // Removing an accepted tag rejects it.
+        app.handle_key(key('g'));
+        app.handle_key(key('d'));
+        assert_eq!(app.db.entry(id).unwrap().unwrap().tags, vec!["rust"]);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.entries[0].tags, vec!["rust"], "list reloaded");
+    }
+
+    #[test]
+    fn accepted_entry_tags_show_up_as_tags() {
+        let (mut app, _, id) = app_with_suggestions();
+        app.handle_key(key('t'));
+        app.handle_key(key('A'));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(
+            app.db.entry(id).unwrap().unwrap().tags,
+            vec!["news", "rust"]
+        );
+
+        // A tag only used on entries gets its own row, and opens.
+        app.handle_key(key('2'));
+        let tags: Vec<_> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                FeedRow::Tag { name, total, .. } => Some(format!("{name} {total}")),
+                FeedRow::Feed(..) => None,
+            })
+            .collect();
+        assert_eq!(tags, vec!["news 1", "rust 1"]);
+        app.selected = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Tag { name, .. } if name == "rust"))
+            .unwrap();
+        app.handle_key(key('l'));
+        assert_eq!(
+            app.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![id]
+        );
+
+        // And the filter matches entry tags.
+        app.handle_key(key('1'));
+        app.handle_key(key('/'));
+        type_str(&mut app, "rus");
+        assert_eq!(app.entries.len(), 1);
+    }
+
+    #[test]
+    fn rejected_suggestions_stay_rejected_after_refresh() {
+        let (mut app, feed, id) = app_with_suggestions();
+        app.handle_key(key('t'));
+        app.handle_key(key('n'));
+        app.handle_key(key('n'));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        let with_cats = SAMPLE_RSS.replace(
+            "<guid>post-1</guid>",
+            "<guid>post-1</guid><category>rust</category><category>news</category>",
+        );
+        app.apply_fetch(&feed, fetched(&feed, with_cats)).unwrap();
+        let e = app.db.entry(id).unwrap().unwrap();
+        assert!(e.suggested.is_empty() && e.tags.is_empty());
     }
 
     #[test]

@@ -9,7 +9,11 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
-use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats, tag_name};
+use crate::model::{
+    Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagSource, TagState,
+    TagSummary, tag_name,
+};
+use crate::tagging::Subject;
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -104,6 +108,18 @@ UPDATE tags SET collapsed = 1 WHERE name IN (SELECT name FROM collapsed_folders)
 DROP TABLE collapsed_folders;
 ALTER TABLE feeds DROP COLUMN folder;
 "#,
+    // 10: tags on entries: suggestions (from feed categories, rules and
+    // plugins) and their accepted / rejected state.
+    r#"
+CREATE TABLE entry_tags (
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    state    TEXT NOT NULL,
+    source   TEXT NOT NULL,
+    PRIMARY KEY (entry_id, tag_id)
+) WITHOUT ROWID;
+CREATE INDEX entry_tags_tag ON entry_tags(tag_id, state);
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -141,13 +157,53 @@ const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
      JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
 
-/// Remove tags no feed has any more.
+/// Remove tags nothing uses any more. Tags with only rejected suggestions
+/// are kept, so the rejection is remembered.
 fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM feed_tags)",
+        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM feed_tags) \
+         AND id NOT IN (SELECT tag_id FROM entry_tags)",
         [],
     )?;
     Ok(())
+}
+
+/// Ids of entries tagged `?1` directly (accepted).
+const ENTRIES_WITH_TAG: &str = "SELECT et.entry_id FROM entry_tags et \
+     JOIN tags t ON t.id = et.tag_id WHERE t.name = ?1 AND et.state = 'accepted'";
+
+/// Record suggestions for one entry. New tags start as suggested (or
+/// accepted for `accept` rules); an existing decision is never undone, except
+/// that an `accept` rule upgrades a pending suggestion. Tags the entry's feed
+/// already has are skipped.
+fn add_suggestions(
+    conn: &Connection,
+    entry_id: i64,
+    feed_id: i64,
+    suggestions: &[Suggestion],
+) -> Result<usize> {
+    let mut added = 0;
+    for s in suggestions {
+        let Some(name) = tag_name(&s.tag) else {
+            continue;
+        };
+        conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+        let state = if s.accept {
+            TagState::Accepted
+        } else {
+            TagState::Suggested
+        };
+        added += conn.execute(
+            "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
+             SELECT ?1, t.id, ?3, ?4 FROM tags t WHERE t.name = ?2 \
+               AND NOT EXISTS (SELECT 1 FROM feed_tags WHERE feed_id = ?5 AND tag_id = t.id) \
+             ON CONFLICT (entry_id, tag_id) DO UPDATE \
+               SET state = excluded.state, source = excluded.source \
+               WHERE state = 'suggested' AND excluded.state = 'accepted'",
+            params![entry_id, name, state.as_str(), s.source.as_str(), feed_id],
+        )?;
+    }
+    Ok(added)
 }
 
 fn ts(dt: &DateTime<Utc>) -> String {
@@ -189,6 +245,8 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
         read: r.get("read")?,
         starred: r.get("starred")?,
         archived: r.get("archived")?,
+        tags: Vec::new(),      // filled in by `attach_entry_tags`
+        suggested: Vec::new(), // likewise
     })
 }
 
@@ -398,6 +456,12 @@ impl Db {
                          SELECT feed_id, ?2 FROM feed_tags WHERE tag_id = ?1",
                         params![old_id, target],
                     )?;
+                    // Where an entry has both, the target's decision stands.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, state, source) \
+                         SELECT entry_id, ?2, state, source FROM entry_tags WHERE tag_id = ?1",
+                        params![old_id, target],
+                    )?;
                     tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
                 }
                 // Same tag (perhaps a change of case), or a new name.
@@ -411,6 +475,148 @@ impl Db {
         }
         tx.commit()?;
         Ok(usize::try_from(n).unwrap_or_default())
+    }
+
+    /// Every tag in use (by a feed, or accepted on an entry), with counts
+    /// over the entries it covers, sorted by name.
+    pub fn tag_summaries(&self) -> Result<Vec<TagSummary>> {
+        let mut stmt = self.conn.prepare(
+            "WITH tagged (tag_id, entry_id) AS ( \
+               SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
+               UNION \
+               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted') \
+             SELECT t.name, t.collapsed, COUNT(e.id), \
+               COALESCE(SUM(CASE WHEN e.read = 0 THEN 1 ELSE 0 END), 0) \
+             FROM tags t \
+               LEFT JOIN tagged ON tagged.tag_id = t.id \
+               LEFT JOIN entries e ON e.id = tagged.entry_id \
+             WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
+                OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id AND state = 'accepted') \
+             GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TagSummary {
+                name: r.get(0)?,
+                collapsed: r.get(1)?,
+                total: r.get(2)?,
+                unread: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store suggestions for entries of `feed_id`, found by guid (entries
+    /// that weren't stored, e.g. deleted ones, are skipped). Returns how
+    /// many tags were added.
+    pub fn suggest_tags(&self, feed_id: i64, by_guid: &[(&str, Vec<Suggestion>)]) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let mut added = 0;
+        for (guid, suggestions) in by_guid {
+            let id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM entries WHERE feed_id = ?1 AND guid = ?2",
+                    params![feed_id, guid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                added += add_suggestions(&tx, id, feed_id, suggestions)?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// All tags on an entry, including rejected ones, sorted by name.
+    pub fn entry_tags(&self, entry_id: i64) -> Result<Vec<EntryTag>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, et.state, et.source FROM entry_tags et \
+             JOIN tags t ON t.id = et.tag_id WHERE et.entry_id = ?1 \
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([entry_id], |r| {
+            Ok(EntryTag {
+                tag: r.get(0)?,
+                state: TagState::from_db(&r.get::<_, String>(1)?),
+                source: TagSource::from_db(&r.get::<_, String>(2)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set a tag's state on an entry, adding the tag (with `source`) if the
+    /// entry doesn't have it yet. Rejecting an accepted tag removes it and
+    /// keeps it from being suggested again.
+    pub fn set_entry_tag(
+        &self,
+        entry_id: i64,
+        tag: &str,
+        state: TagState,
+        source: TagSource,
+    ) -> Result<()> {
+        let Some(name) = tag_name(tag) else {
+            bail!("tag name is empty");
+        };
+        let tx = self.write_tx()?;
+        tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+        tx.execute(
+            "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
+             SELECT ?1, id, ?3, ?4 FROM tags WHERE name = ?2 \
+             ON CONFLICT (entry_id, tag_id) DO UPDATE SET state = excluded.state",
+            params![entry_id, name, state.as_str(), source.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-run `suggest` (the rules) over every stored entry: pending rule
+    /// suggestions are recomputed, accepted and rejected tags are kept.
+    /// Returns how many tags were suggested or applied.
+    pub fn retag(&self, suggest: impl Fn(&Subject<'_>) -> Vec<Suggestion>) -> Result<usize> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "DELETE FROM entry_tags WHERE state = 'suggested' AND source = 'rule'",
+            [],
+        )?;
+        let mut work = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT e.id, e.feed_id, e.title, e.content, e.link, e.author, f.url, \
+                   (SELECT group_concat(t.name, char(31)) FROM entry_tags et \
+                    JOIN tags t ON t.id = et.tag_id \
+                    WHERE et.entry_id = e.id AND et.source = 'category') \
+                 FROM entries e JOIN feeds f ON f.id = e.feed_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let categories: Vec<String> = r
+                    .get::<_, Option<String>>(7)?
+                    .map(|c| c.split('\u{1f}').map(str::to_string).collect())
+                    .unwrap_or_default();
+                let (title, content): (String, String) = (r.get(2)?, r.get(3)?);
+                let (link, author): (Option<String>, Option<String>) = (r.get(4)?, r.get(5)?);
+                let feed_url: String = r.get(6)?;
+                let subject = Subject {
+                    title: &title,
+                    content: &content,
+                    link: link.as_deref(),
+                    author: author.as_deref(),
+                    feed_url: &feed_url,
+                    categories: &categories,
+                };
+                let suggestions = suggest(&subject);
+                if !suggestions.is_empty() {
+                    work.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, suggestions));
+                }
+            }
+        }
+        let mut added = 0;
+        for (entry_id, feed_id, suggestions) in work {
+            added += add_suggestions(&tx, entry_id, feed_id, &suggestions)?;
+        }
+        prune_tags(&tx)?;
+        tx.commit()?;
+        Ok(added)
     }
 
     /// Names of collapsed tags.
@@ -550,57 +756,101 @@ impl Db {
     }
 
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!("{ENTRY_SELECT} WHERE e.id = ?1"),
-                [id],
-                entry_from_row,
-            )
-            .optional()?)
+        Ok(self.query_entries("WHERE e.id = ?1", [id], Some(id))?.pop())
+    }
+
+    /// Run an entry query (`tail` follows the SELECT), with tags attached.
+    /// `only` limits the tag lookup to one entry.
+    fn query_entries<P: rusqlite::Params>(
+        &self,
+        tail: &str,
+        params: P,
+        only: Option<i64>,
+    ) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!("{ENTRY_SELECT} {tail}"))?;
+        let rows = stmt.query_map(params, entry_from_row)?;
+        let mut entries: Vec<Entry> = rows.collect::<rusqlite::Result<_>>()?;
+        self.attach_entry_tags(&mut entries, only)?;
+        Ok(entries)
+    }
+
+    fn attach_entry_tags(&self, entries: &mut [Entry], only: Option<i64>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT et.entry_id, t.name, et.state FROM entry_tags et \
+             JOIN tags t ON t.id = et.tag_id \
+             WHERE et.state != 'rejected' AND (?1 IS NULL OR et.entry_id = ?1) \
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let mut by_entry: HashMap<i64, (Vec<String>, Vec<String>)> = HashMap::new();
+        for row in stmt.query_map([only], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, name, state) = row?;
+            let slot = by_entry.entry(id).or_default();
+            match TagState::from_db(&state) {
+                TagState::Accepted => slot.0.push(name),
+                _ => slot.1.push(name),
+            }
+        }
+        for e in entries {
+            if let Some((tags, suggested)) = by_entry.remove(&e.id) {
+                e.tags = tags;
+                e.suggested = suggested;
+            }
+        }
+        Ok(())
     }
 
     pub fn entries_for_feed(&self, feed_id: i64) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.feed_id = ?1 ORDER BY e.published DESC, e.id DESC"
-        ))?;
-        let rows = stmt.query_map([feed_id], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            "WHERE e.feed_id = ?1 ORDER BY e.published DESC, e.id DESC",
+            [feed_id],
+            None,
+        )
     }
 
     /// The dashboard: every entry not archived, read or not.
     pub fn inbox_entries(&self) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.archived = 0 ORDER BY e.published DESC, e.id DESC"
-        ))?;
-        let rows = stmt.query_map([], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            "WHERE e.archived = 0 ORDER BY e.published DESC, e.id DESC",
+            [],
+            None,
+        )
     }
 
     pub fn unread_entries(&self) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.read = 0 ORDER BY e.published DESC, e.id DESC"
-        ))?;
-        let rows = stmt.query_map([], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            "WHERE e.read = 0 ORDER BY e.published DESC, e.id DESC",
+            [],
+            None,
+        )
     }
 
-    /// Entries of every feed with tag `tag`.
+    /// Entries with tag `tag`: those of its feeds plus those tagged directly.
     pub fn entries_for_tag(&self, tag: &str) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.feed_id IN ({FEEDS_WITH_TAG}) \
-             ORDER BY e.published DESC, e.id DESC"
-        ))?;
-        let rows = stmt.query_map([tag], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            &format!(
+                "WHERE e.feed_id IN ({FEEDS_WITH_TAG}) OR e.id IN ({ENTRIES_WITH_TAG}) \
+                 ORDER BY e.published DESC, e.id DESC"
+            ),
+            [tag],
+            None,
+        )
     }
 
     pub fn starred_entries(&self) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.starred = 1 ORDER BY e.published DESC, e.id DESC"
-        ))?;
-        let rows = stmt.query_map([], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            "WHERE e.starred = 1 ORDER BY e.published DESC, e.id DESC",
+            [],
+            None,
+        )
     }
 
     pub fn set_starred(&self, entry_id: i64, starred: bool) -> Result<()> {
@@ -618,12 +868,12 @@ impl Db {
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
-        let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE e.title LIKE ?1 ESCAPE '\\' OR e.content LIKE ?1 ESCAPE '\\' \
-             ORDER BY e.published DESC, e.id DESC LIMIT 500"
-        ))?;
-        let rows = stmt.query_map([format!("%{escaped}%")], entry_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_entries(
+            "WHERE e.title LIKE ?1 ESCAPE '\\' OR e.content LIKE ?1 ESCAPE '\\' \
+             ORDER BY e.published DESC, e.id DESC LIMIT 500",
+            [format!("%{escaped}%")],
+            None,
+        )
     }
 
     /// Mark an entry read or unread. Marking it unread also un-archives it,
@@ -668,7 +918,8 @@ impl Db {
     pub fn mark_tag_read(&self, tag: &str) -> Result<usize> {
         let n = self.conn.execute(
             &format!(
-                "UPDATE entries SET read = 1 WHERE read = 0 AND feed_id IN ({FEEDS_WITH_TAG})"
+                "UPDATE entries SET read = 1 WHERE read = 0 \
+                 AND (feed_id IN ({FEEDS_WITH_TAG}) OR id IN ({ENTRIES_WITH_TAG}))"
             ),
             [tag],
         )?;
@@ -956,6 +1207,191 @@ mod tests {
             "blank removes"
         );
         assert!(tags_of(&db, a.id).is_empty() && tags_of(&db, b.id).is_empty());
+    }
+
+    fn suggestion(tag: &str, source: TagSource, accept: bool) -> Suggestion {
+        Suggestion {
+            tag: tag.into(),
+            source,
+            accept,
+        }
+    }
+
+    fn states(db: &Db, entry_id: i64) -> Vec<(String, &'static str)> {
+        db.entry_tags(entry_id)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.tag, t.state.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn entry_tag_suggestions_and_decisions() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.set_feed_tags(f.id, &["Tech".into()]).unwrap();
+        db.insert_entries(f.id, &[entry("1")]).unwrap();
+        let id = db.entries_for_feed(f.id).unwrap()[0].id;
+
+        let first = vec![
+            suggestion("rust", TagSource::Category, false),
+            suggestion("tech", TagSource::Category, false), // the feed already has it
+            suggestion("news", TagSource::Rule, true),
+        ];
+        db.suggest_tags(
+            f.id,
+            &[
+                ("1", first),
+                ("missing", vec![suggestion("x", TagSource::Rule, false)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            states(&db, id),
+            vec![("news".into(), "accepted"), ("rust".into(), "suggested")]
+        );
+        let e = db.entry(id).unwrap().unwrap();
+        assert_eq!(
+            (e.tags, e.suggested),
+            (vec!["news".to_string()], vec!["rust".to_string()])
+        );
+
+        // Decisions stick: a later suggestion doesn't undo a rejection, and
+        // an accept rule only upgrades pending suggestions.
+        db.set_entry_tag(id, "rust", TagState::Rejected, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(id, "news", TagState::Rejected, TagSource::User)
+            .unwrap();
+        db.suggest_tags(
+            f.id,
+            &[(
+                "1",
+                vec![
+                    suggestion("rust", TagSource::Rule, true),
+                    suggestion("news", TagSource::Category, false),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            states(&db, id),
+            vec![("news".into(), "rejected"), ("rust".into(), "rejected")]
+        );
+        let e = db.entry(id).unwrap().unwrap();
+        assert!(
+            e.tags.is_empty() && e.suggested.is_empty(),
+            "rejected tags are hidden"
+        );
+
+        db.suggest_tags(
+            f.id,
+            &[("1", vec![suggestion("async", TagSource::Category, false)])],
+        )
+        .unwrap();
+        db.suggest_tags(
+            f.id,
+            &[("1", vec![suggestion("async", TagSource::Rule, true)])],
+        )
+        .unwrap();
+        assert!(
+            states(&db, id).contains(&("async".into(), "accepted")),
+            "accept rule upgrades"
+        );
+
+        // Rejected-only tags survive pruning, so the rejection is remembered.
+        db.set_feed_tags(f.id, &[]).unwrap();
+        assert!(db.entry_tags(id).unwrap().iter().any(|t| t.tag == "rust"));
+    }
+
+    #[test]
+    fn entry_tags_in_tag_views_and_counts() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        db.set_feed_tags(a.id, &["rust".into()]).unwrap();
+        db.insert_entries(a.id, &[entry("a1"), entry("a2")])
+            .unwrap();
+        db.insert_entries(b.id, &[entry("b1"), entry("b2")])
+            .unwrap();
+        let b1 = db
+            .entries_for_feed(b.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.guid == "b1")
+            .unwrap();
+        let a1 = db
+            .entries_for_feed(a.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.guid == "a1")
+            .unwrap();
+        db.set_entry_tag(b1.id, "Rust", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(a1.id, "rust", TagState::Accepted, TagSource::User)
+            .unwrap(); // also via feed
+        db.set_entry_tag(b1.id, "solo", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(b1.id, "pending", TagState::Suggested, TagSource::Rule)
+            .unwrap();
+
+        assert_eq!(
+            db.entries_for_tag("rust").unwrap().len(),
+            3,
+            "feed's two plus b1"
+        );
+        let sums: Vec<_> = db
+            .tag_summaries()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.unread, t.total))
+            .collect();
+        assert_eq!(
+            sums,
+            vec![("rust".into(), 3, 3), ("solo".into(), 1, 1)],
+            "no double counting; suggestions aren't tags yet"
+        );
+        assert_eq!(db.mark_tag_read("rust").unwrap(), 3);
+
+        // Renaming onto another tag merges entry tags too.
+        db.rename_tag("solo", Some("rust")).unwrap();
+        assert_eq!(db.entry(b1.id).unwrap().unwrap().tags, vec!["rust"]);
+    }
+
+    #[test]
+    fn retag_recomputes_rule_suggestions() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("https://u", "t").unwrap();
+        let mut a = entry("a");
+        a.title = "About Rust".into();
+        db.insert_entries(f.id, &[a, entry("b")]).unwrap();
+        let ids: Vec<_> = db
+            .entries_for_feed(f.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.guid, e.id))
+            .collect();
+        let id = |g: &str| ids.iter().find(|(guid, _)| guid == g).unwrap().1;
+        db.set_entry_tag(id("b"), "lang", TagState::Rejected, TagSource::Rule)
+            .unwrap();
+
+        let rule = |subject: &Subject<'_>| {
+            let mut out = vec![suggestion("lang", TagSource::Rule, false)];
+            if subject.title.contains("Rust") {
+                out.push(suggestion("rust", TagSource::Rule, false));
+            }
+            out
+        };
+        assert_eq!(
+            db.retag(rule).unwrap(),
+            2,
+            "rust + lang on a; b's lang stays rejected"
+        );
+        assert_eq!(states(&db, id("b")), vec![("lang".into(), "rejected")]);
+        assert_eq!(db.retag(|_| Vec::new()).unwrap(), 0);
+        assert!(
+            db.entry_tags(id("a")).unwrap().is_empty(),
+            "stale rule suggestions go away"
+        );
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub enum Action {
     RefreshAll,
     ToggleRead,
     ToggleStar,
+    /// Review the entry's tags and suggestions.
+    EditTags,
     /// Archive / un-archive the entry, or archive every entry in the list.
     ToggleArchive,
     ArchiveAll,
@@ -63,7 +65,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order shown in documentation.
-    pub const ALL: [Action; 32] = [
+    pub const ALL: [Action; 33] = [
         Action::Up,
         Action::Down,
         Action::Top,
@@ -87,6 +89,7 @@ impl Action {
         Action::RefreshAll,
         Action::ToggleRead,
         Action::ToggleStar,
+        Action::EditTags,
         Action::ToggleArchive,
         Action::ArchiveAll,
         Action::ToggleFold,
@@ -125,6 +128,7 @@ impl Action {
             RefreshAll => ("refresh-all", &["R"]),
             ToggleRead => ("toggle-read", &["m"]),
             ToggleStar => ("toggle-star", &["f"]),
+            EditTags => ("tags", &["t"]),
             ToggleArchive => ("toggle-archive", &["x"]),
             ArchiveAll => ("archive-all", &["X"]),
             ToggleFold => ("toggle-fold", &["z"]),

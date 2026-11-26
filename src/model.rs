@@ -47,6 +47,11 @@ pub struct Entry {
     pub starred: bool,
     /// Done with: hidden from the dashboard. Archived entries are always read.
     pub archived: bool,
+    /// Tags on this entry itself (accepted), sorted. Its feed's tags are
+    /// separate.
+    pub tags: Vec<String>,
+    /// Suggested tags waiting to be accepted or rejected, sorted.
+    pub suggested: Vec<String>,
 }
 
 /// An entry as parsed from a feed, before it has been stored.
@@ -58,6 +63,95 @@ pub struct NewEntry {
     pub author: Option<String>,
     pub published: Option<DateTime<Utc>>,
     pub content: String,
+    /// The feed's own categories for this entry (`<category>`), tidied.
+    pub categories: Vec<String>,
+}
+
+/// Where a tag suggestion came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagSource {
+    /// The feed's `<category>` for the entry.
+    Category,
+    /// A `[[tags.rules]]` rule from the config.
+    Rule,
+    /// A plugin.
+    Plugin,
+    /// Added by the user.
+    User,
+}
+
+impl TagSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TagSource::Category => "category",
+            TagSource::Rule => "rule",
+            TagSource::Plugin => "plugin",
+            TagSource::User => "user",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "category" => TagSource::Category,
+            "rule" => TagSource::Rule,
+            "plugin" => TagSource::Plugin,
+            _ => TagSource::User,
+        }
+    }
+}
+
+/// A tag proposed for an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub tag: String,
+    pub source: TagSource,
+    /// Apply it directly instead of suggesting it (rules with `accept`).
+    pub accept: bool,
+}
+
+/// What the user decided about a tag on an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagState {
+    Suggested,
+    Accepted,
+    /// Rejected suggestions are kept so they are never suggested again.
+    Rejected,
+}
+
+impl TagState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TagState::Suggested => "suggested",
+            TagState::Accepted => "accepted",
+            TagState::Rejected => "rejected",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "accepted" => TagState::Accepted,
+            "rejected" => TagState::Rejected,
+            _ => TagState::Suggested,
+        }
+    }
+}
+
+/// One tag on an entry, as shown in the tags panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryTag {
+    pub tag: String,
+    pub state: TagState,
+    pub source: TagSource,
+}
+
+/// A tag with counts over every entry it covers (its feeds' entries plus
+/// entries tagged directly).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagSummary {
+    pub name: String,
+    pub unread: i64,
+    pub total: i64,
+    pub collapsed: bool,
 }
 
 /// Aggregate counts across all feeds.

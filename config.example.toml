@@ -25,6 +25,25 @@ reader_width = 100
 # Run in order. See `dear plugins` for the list.
 enabled = ["strip-tracking", "reading-time"]
 
+[tags]
+# Suggest each entry's own <category> values as tags (you accept or reject them
+# with `t`).
+categories = true
+
+# Rules suggest a tag when a regex matches. `match` picks the fields: title,
+# content (as plain text), link, author, feed (the feed's URL), category.
+# Defaults to title and content. `accept = true` applies the tag directly.
+# Run `dear retag` after changing rules to apply them to stored entries.
+# [[tags.rules]]
+# tag = "rust"
+# pattern = '(?i)\brust\b'
+#
+# [[tags.rules]]
+# tag = "release"
+# pattern = "github.com/.*/releases"
+# match = ["feed"]
+# accept = true
+
 [keys]
 # Override the keys for any action; `dear keys` lists actions and current keys.
 # Listing an action replaces its defaults; [] unbinds it. Keys: single

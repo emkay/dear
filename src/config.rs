@@ -20,6 +20,7 @@ pub struct Config {
     pub general: General,
     pub ui: Ui,
     pub plugins: Plugins,
+    pub tags: Tags,
     /// Key bindings per action, replacing that action's defaults. See
     /// `crate::keys` for names and syntax.
     pub keys: BTreeMap<String, Vec<String>>,
@@ -95,6 +96,48 @@ impl Default for Ui {
     }
 }
 
+/// Automatic tag suggestions.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tags {
+    /// Suggest the feed's own `<category>` values as tags.
+    pub categories: bool,
+    pub rules: Vec<TagRule>,
+}
+
+impl Default for Tags {
+    fn default() -> Self {
+        Self {
+            categories: true,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// `[[tags.rules]]`: suggest `tag` for entries where `pattern` (a regex)
+/// matches any of the `match` fields.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TagRule {
+    pub tag: String,
+    pub pattern: String,
+    /// Fields to search: "title", "content", "link", "author", "feed"
+    /// (the feed's URL), "category". Defaults to title and content.
+    #[serde(default = "TagRule::default_fields", rename = "match")]
+    pub fields: Vec<String>,
+    /// Apply the tag directly instead of suggesting it.
+    #[serde(default)]
+    pub accept: bool,
+}
+
+impl TagRule {
+    pub const FIELDS: &[&str] = &["title", "content", "link", "author", "feed", "category"];
+
+    fn default_fields() -> Vec<String> {
+        vec!["title".into(), "content".into()]
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plugins {
@@ -145,6 +188,7 @@ impl Config {
         if g.timeout_secs == 0 {
             bail!("general.timeout_secs must be at least 1");
         }
+        crate::tagging::Tagger::new(&config.tags)?;
         // An invalid strftime specifier would make every date render panic.
         StrftimeItems::new(&config.ui.date_format)
             .parse()
@@ -221,6 +265,40 @@ mod tests {
         assert!(Config::parse("[general]\nmax_concurrent_fetches = 0").is_err());
         assert!(Config::parse("[general]\nmax_fetches_per_host = 0").is_err());
         assert_eq!(Config::default().general.max_fetches_per_host, 1);
+    }
+
+    #[test]
+    fn tag_rules() {
+        let c = Config::parse(
+            r#"
+            [tags]
+            categories = false
+            [[tags.rules]]
+            tag = "rust"
+            pattern = '(?i)\brust\b'
+            [[tags.rules]]
+            tag = "releases"
+            pattern = "github.com/.*/releases"
+            match = ["feed"]
+            accept = true
+            "#,
+        )
+        .unwrap();
+        assert!(!c.tags.categories);
+        assert_eq!(c.tags.rules[0].fields, vec!["title", "content"]);
+        assert!(c.tags.rules[1].accept);
+        assert!(
+            Config::default().tags.categories,
+            "categories on by default"
+        );
+
+        let err = |toml: &str| Config::parse(toml).unwrap_err().to_string();
+        assert!(err("[[tags.rules]]\ntag = \"x\"\npattern = \"(\"").contains("tags.rules[0]"));
+        assert!(err("[[tags.rules]]\ntag = \" \"\npattern = \"x\"").contains("tag"));
+        assert!(
+            err("[[tags.rules]]\ntag = \"x\"\npattern = \"x\"\nmatch = [\"body\"]")
+                .contains("body")
+        );
     }
 
     #[test]

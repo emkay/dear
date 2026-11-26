@@ -17,6 +17,7 @@ use crate::db::Db;
 use crate::feed::{self, Fetcher, ParsedFeed, Request, Response, Status};
 use crate::model::Feed;
 use crate::plugin::Registry;
+use crate::tagging::{Subject, Tagger};
 
 pub type FetchResult = Result<Response<ParsedFeed>>;
 
@@ -235,6 +236,7 @@ fn backoff(failures: i64) -> TimeDelta {
 pub fn store(
     db: &mut Db,
     plugins: &Registry,
+    tagger: &Tagger,
     feed: &Feed,
     result: FetchResult,
     now: DateTime<Utc>,
@@ -268,6 +270,18 @@ pub fn store(
             let mut entries = body.entries;
             plugins.entries_fetched(feed, &mut entries);
             let new = db.insert_entries(feed.id, &entries)?;
+            // Suggest tags for every listed entry, not just new ones, so
+            // entries stored before a rule or category existed catch up.
+            let suggestions: Vec<(&str, Vec<_>)> = entries
+                .iter()
+                .map(|e| {
+                    let mut s = tagger.suggest(&Subject::new(feed, e));
+                    plugins.suggest_tags(feed, e, &mut s);
+                    (e.guid.as_str(), s)
+                })
+                .filter(|(_, s)| !s.is_empty())
+                .collect();
+            db.suggest_tags(feed.id, &suggestions)?;
             db.record_success(
                 feed.id,
                 body.title.as_deref(),
@@ -302,10 +316,11 @@ pub fn refresh_feed(
     db: &mut Db,
     fetcher: &dyn Fetcher,
     plugins: &Registry,
+    tagger: &Tagger,
     feed: &Feed,
 ) -> Result<Report> {
     let result = fetch(fetcher, feed);
-    store(db, plugins, feed, result, Utc::now())?.context("feed was removed while fetching")
+    store(db, plugins, tagger, feed, result, Utc::now())?.context("feed was removed while fetching")
 }
 
 #[cfg(test)]
@@ -350,11 +365,11 @@ mod tests {
         let fetcher = FnFetcher(sample);
         let new = |r: Report| r.outcome;
         assert_eq!(
-            new(refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap()),
+            new(refresh_feed(&mut db, &fetcher, &plugins, &Tagger::default(), &feed).unwrap()),
             Outcome::Updated { new: 2 }
         );
         assert_eq!(
-            new(refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap()),
+            new(refresh_feed(&mut db, &fetcher, &plugins, &Tagger::default(), &feed).unwrap()),
             Outcome::Updated { new: 0 }
         );
         let entries = db.entries_for_feed(feed.id).unwrap();
@@ -374,7 +389,7 @@ mod tests {
         let mut waits = Vec::new();
         for _ in 0..3 {
             let result = fetch(&FnFetcher(sample), &feed);
-            let report = store(&mut db, &plugins, &feed, result, now)
+            let report = store(&mut db, &plugins, &Tagger::default(), &feed, result, now)
                 .unwrap()
                 .unwrap();
             let Outcome::Failed { error, retry_at } = report.outcome else {
@@ -405,11 +420,11 @@ mod tests {
             ),
         });
         let plugins = Registry::default();
-        let first = refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap();
+        let first = refresh_feed(&mut db, &fetcher, &plugins, &Tagger::default(), &feed).unwrap();
         assert_eq!(first.outcome, Outcome::Updated { new: 2 });
         let feed = db.feed(feed.id).unwrap().unwrap();
         assert_eq!(feed.etag.as_deref(), Some("\"v1\""));
-        let second = refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap();
+        let second = refresh_feed(&mut db, &fetcher, &plugins, &Tagger::default(), &feed).unwrap();
         assert_eq!(second.outcome, Outcome::NotModified);
         assert_eq!(second.describe(), "no changes");
     }
@@ -427,7 +442,9 @@ mod tests {
                     permanent,
                 }
                 .try_map(|b, u| feed::parse(&b, u));
-                store(db, &plugins, feed, response, now).unwrap().unwrap()
+                store(db, &plugins, &Tagger::default(), feed, response, now)
+                    .unwrap()
+                    .unwrap()
             };
 
         let gone = db.add_feed("https://gone.example/rss", "").unwrap();
@@ -470,6 +487,40 @@ mod tests {
     }
 
     #[test]
+    fn store_suggests_tags_from_categories_and_rules() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.com/rss", "").unwrap();
+        let rss = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><guid>1</guid><title>Rust 2.0</title><category>Programming</category></item>\
+            <item><guid>2</guid><title>Other</title></item></channel></rss>";
+        let config = crate::config::Tags {
+            categories: true,
+            rules: vec![crate::config::TagRule {
+                tag: "rust".into(),
+                pattern: "(?i)rust".into(),
+                fields: vec!["title".into()],
+                accept: true,
+            }],
+        };
+        let tagger = Tagger::new(&config).unwrap();
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
+        refresh_feed(&mut db, &fetcher, &Registry::default(), &tagger, &feed).unwrap();
+        let first = db
+            .entries_for_feed(feed.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.guid == "1")
+            .unwrap();
+        assert_eq!(first.tags, vec!["rust"], "accept rule applies directly");
+        assert_eq!(
+            first.suggested,
+            vec!["Programming"],
+            "category is suggested"
+        );
+    }
+
+    #[test]
     fn stale_results_are_dropped() {
         let mut db = Db::open_in_memory().unwrap();
         let plugins = Registry::default();
@@ -486,14 +537,30 @@ mod tests {
         let deleted = db.add_feed("good", "").unwrap();
         db.delete_feed(deleted.id).unwrap();
         assert_eq!(
-            store(&mut db, &plugins, &deleted, parsed("good"), Utc::now()).unwrap(),
+            store(
+                &mut db,
+                &plugins,
+                &Tagger::default(),
+                &deleted,
+                parsed("good"),
+                Utc::now()
+            )
+            .unwrap(),
             None
         );
 
         let edited = db.add_feed("old-url", "").unwrap();
         db.update_feed(edited.id, "new-url", "").unwrap();
         assert_eq!(
-            store(&mut db, &plugins, &edited, parsed("old-url"), Utc::now()).unwrap(),
+            store(
+                &mut db,
+                &plugins,
+                &Tagger::default(),
+                &edited,
+                parsed("old-url"),
+                Utc::now()
+            )
+            .unwrap(),
             None
         );
         assert_eq!(db.stats().unwrap().entries, 0);

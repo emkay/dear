@@ -14,6 +14,7 @@ use dear::feed::{Fetcher, HttpFetcher};
 use dear::model::parse_tags;
 use dear::plugin::{self, Registry};
 use dear::refresh::{Outcome, Refresher, refresh_feed, store};
+use dear::tagging::Tagger;
 
 #[derive(Parser)]
 #[command(version, about = "A terminal RSS reader")]
@@ -55,6 +56,8 @@ enum Command {
         #[arg(long)]
         days: Option<u64>,
     },
+    /// Re-run `[[tags.rules]]` over all stored entries (after editing them)
+    Retag,
     /// Show read / unread counts
     Stats,
     /// List available plugins
@@ -98,6 +101,7 @@ fn main() -> Result<()> {
         .map_err(|unknown| anyhow!("unknown plugin(s) in config: {}", unknown.join(", ")))?;
     let db_path = config.database_path()?;
     let mut db = Db::open(&db_path)?;
+    let tagger = Tagger::new(&config.tags)?;
     let fetcher: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(Duration::from_secs(
         config.general.timeout_secs,
     )));
@@ -111,7 +115,7 @@ fn main() -> Result<()> {
             let feed = db.add_feed(&url, &title)?;
             db.set_feed_tags(feed.id, &parse_tags(&tags.join(",")))?;
             println!("added feed {}", feed.id);
-            let report = refresh_feed(&mut db, &*fetcher, &plugins, &feed)?;
+            let report = refresh_feed(&mut db, &*fetcher, &plugins, &tagger, &feed)?;
             match report.outcome {
                 Outcome::Failed { error, .. } => {
                     bail!("fetching feed: {}", clean_line(&error))
@@ -174,7 +178,14 @@ fn main() -> Result<()> {
             }
             for _ in 0..live.len() {
                 let Some(done) = refresher.recv() else { break };
-                let Some(report) = store(&mut db, &plugins, &done.feed, done.result, Utc::now())?
+                let Some(report) = store(
+                    &mut db,
+                    &plugins,
+                    &tagger,
+                    &done.feed,
+                    done.result,
+                    Utc::now(),
+                )?
                 else {
                     continue;
                 };
@@ -199,6 +210,14 @@ fn main() -> Result<()> {
                     "cleaned up {} old archived entries",
                     db.delete_old_read(cutoff)?
                 );
+            }
+        }
+        Some(Command::Retag) => {
+            if !tagger.has_rules() {
+                println!("no [[tags.rules]] in the config; nothing to do");
+            } else {
+                let n = db.retag(|s| tagger.rule_suggestions(s))?;
+                println!("suggested or applied {n} tags from rules");
             }
         }
         Some(Command::Cleanup { days }) => {

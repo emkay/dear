@@ -11,7 +11,7 @@
 //! enabled = ["strip-tracking", "reading-time"]
 //! ```
 
-use crate::model::{Entry, Feed, NewEntry};
+use crate::model::{Entry, Feed, NewEntry, Suggestion};
 
 pub trait Plugin: Send + Sync {
     /// Unique name used in the config file.
@@ -28,6 +28,10 @@ pub trait Plugin: Send + Sync {
 
     /// Called with the plain-text body of an entry before it is displayed.
     fn on_render_entry(&self, _entry: &Entry, _body: &mut String) {}
+
+    /// Propose tags for a fetched entry. They are stored as suggestions for
+    /// the user to accept or reject (unless `accept` is set).
+    fn suggest_tags(&self, _feed: &Feed, _entry: &NewEntry, _out: &mut Vec<Suggestion>) {}
 }
 
 /// Ordered collection of enabled plugins.
@@ -72,6 +76,12 @@ impl Registry {
     pub fn entries_fetched(&self, feed: &Feed, entries: &mut Vec<NewEntry>) {
         for p in &self.plugins {
             p.on_entries_fetched(feed, entries);
+        }
+    }
+
+    pub fn suggest_tags(&self, feed: &Feed, entry: &NewEntry, out: &mut Vec<Suggestion>) {
+        for p in &self.plugins {
+            p.suggest_tags(feed, entry, out);
         }
     }
 
@@ -193,6 +203,8 @@ mod tests {
             read: false,
             starred: false,
             archived: false,
+            tags: Vec::new(),
+            suggested: Vec::new(),
         };
         let mut body = "word ".repeat(500);
         ReadingTime.on_render_entry(&entry, &mut body);

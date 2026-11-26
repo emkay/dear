@@ -233,6 +233,23 @@ pub fn clean_line(s: &str) -> String {
 /// Parse a feed fetched from `url`. The URL resolves relative links and
 /// gives entries without a guid or link a stable id (otherwise feed-rs
 /// generates a random one, and the entry would look new on every refresh).
+/// Tag names from feed categories: the label if there is one, else the
+/// term; hierarchical terms ("Tech/Rust") give their last part. Overlong or
+/// purely numeric values (ids, not names) are skipped.
+fn categories(cats: &[feed_rs::model::Category]) -> Vec<String> {
+    let names: Vec<String> = cats
+        .iter()
+        .filter_map(|c| {
+            let raw = c.label.as_deref().unwrap_or(&c.term);
+            let last = raw.rsplit('/').find(|p| !p.trim().is_empty())?;
+            let name = clean_line(last);
+            let numeric = name.chars().all(|ch| ch.is_ascii_digit());
+            (name.chars().count() <= 40 && !numeric).then_some(name)
+        })
+        .collect();
+    crate::model::parse_tags(&names.join(","))
+}
+
 pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
     // feed-rs rejects the whole feed if the base isn't an absolute URL.
     let base = url::Url::parse(url).ok().map(|_| url);
@@ -266,6 +283,7 @@ pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
                     .and_then(|a| a.name.as_deref().map(clean_line)),
                 published: e.published.or(e.updated),
                 content,
+                categories: categories(&e.categories),
             }
         })
         .collect();
@@ -517,6 +535,22 @@ mod tests {
             "capped"
         );
         assert_eq!(retry_after("soon", now), None);
+    }
+
+    #[test]
+    fn categories_become_tag_names() {
+        let rss = "<rss version=\"2.0\"><channel><title>t</title><item><title>x</title>\
+            <category>Rust</category><category>Tech/Programming</category>\
+            <category>rust</category><category>12345</category><category> </category>\
+            </item></channel></rss>";
+        let f = parse(rss.as_bytes(), TEST_URL).unwrap();
+        assert_eq!(f.entries[0].categories, vec!["Rust", "Programming"]);
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>A</title><id>urn:x</id>
+            <updated>2026-01-01T00:00:00Z</updated><entry><title>A</title><id>urn:a</id>
+            <updated>2026-01-01T00:00:00Z</updated>
+            <category term="web-dev" label="Web development"/></entry></feed>"#;
+        let f = parse(atom.as_bytes(), TEST_URL).unwrap();
+        assert_eq!(f.entries[0].categories, vec!["Web development"]);
     }
 
     #[test]

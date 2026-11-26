@@ -421,6 +421,7 @@ dependencies = [
  "html2text",
  "quick-xml",
  "ratatui",
+ "regex",
  "rusqlite",
  "serde",
  "tempfile",

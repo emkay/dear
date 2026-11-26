@@ -9,5 +9,6 @@ pub mod model;
 pub mod opml;
 pub mod plugin;
 pub mod refresh;
+pub mod tagging;
 pub mod tui;
 pub mod ui;
