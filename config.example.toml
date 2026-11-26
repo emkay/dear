@@ -34,6 +34,11 @@ categories = true
 # stored; `dear retag` backfills older entries.
 keywords = true
 max_keywords = 3
+# Suggest tags you've used on similar entries: each tag learns a profile from
+# entries you accepted it on (and from its feeds, if it's on two or more), once
+# it has 3 examples.
+learned = true
+max_learned = 2
 
 # Rules suggest a tag when a regex matches. `match` picks the fields: title,
 # content (as plain text), link, author, feed (the feed's URL), category.

@@ -87,6 +87,59 @@ pub fn pick(
         .collect()
 }
 
+/// A sparse TF-IDF vector, normalised to length 1.
+pub type Vector = HashMap<String, f64>;
+
+/// TF-IDF vector of an entry's `terms`, given document frequencies over
+/// `docs` entries. Words seen in at most one entry (or none) carry no
+/// signal for comparing entries and are left out.
+pub fn vector(terms: &[(String, u32)], df: impl Fn(&str) -> u32, docs: u32) -> Vector {
+    let docs = f64::from(docs.max(1));
+    let v: Vector = terms
+        .iter()
+        .filter_map(|(term, tf)| {
+            let df = df(term);
+            (df >= 2).then(|| (term.clone(), f64::from(*tf) * (docs / f64::from(df)).ln()))
+        })
+        .filter(|(_, w)| *w > 0.0)
+        .collect();
+    normalise(v)
+}
+
+fn normalise(mut v: Vector) -> Vector {
+    let len = v.values().map(|w| w * w).sum::<f64>().sqrt();
+    if len > 0.0 {
+        v.values_mut().for_each(|w| *w /= len);
+    }
+    v
+}
+
+/// Average of normalised vectors, keeping the `top` strongest words, and
+/// normalised again: a tag's profile.
+pub fn centroid<'a>(vectors: impl IntoIterator<Item = &'a Vector>, top: usize) -> Vector {
+    let mut sum: Vector = HashMap::new();
+    let mut n = 0.0;
+    for v in vectors {
+        for (term, w) in v {
+            *sum.entry(term.clone()).or_default() += w;
+        }
+        n += 1.0;
+    }
+    let mut weights: Vec<(String, f64)> = sum.into_iter().map(|(t, w)| (t, w / n)).collect();
+    weights.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    weights.truncate(top);
+    normalise(weights.into_iter().collect())
+}
+
+/// Cosine similarity of two normalised vectors.
+pub fn cosine(a: &Vector, b: &Vector) -> f64 {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    small
+        .iter()
+        .filter_map(|(term, w)| large.get(term).map(|v| w * v))
+        .sum()
+}
+
 fn is_stop_word(w: &str) -> bool {
     STOP_WORDS.binary_search(&w).is_ok()
 }
@@ -510,6 +563,35 @@ mod tests {
             vec!["devs"],
             "too short once trimmed"
         );
+    }
+
+    #[test]
+    fn vectors_and_similarity() {
+        let t = |pairs: &[(&str, u32)]| -> Vec<(String, u32)> {
+            pairs.iter().map(|(w, n)| (w.to_string(), *n)).collect()
+        };
+        let df = |w: &str| match w {
+            "tokio" | "async" => 5,
+            "garden" => 5,
+            "onlyhere" => 1,
+            _ => 50,
+        };
+        let a = vector(&t(&[("tokio", 3), ("async", 2), ("onlyhere", 9)]), df, 100);
+        assert!(
+            !a.contains_key("onlyhere"),
+            "words in one entry carry no signal"
+        );
+        let len: f64 = a.values().map(|w| w * w).sum();
+        assert!((len - 1.0).abs() < 1e-9, "normalised");
+        let b = vector(&t(&[("tokio", 1), ("async", 3)]), df, 100);
+        let c = vector(&t(&[("garden", 4)]), df, 100);
+        assert!(cosine(&a, &b) > 0.7);
+        assert_eq!(cosine(&a, &c), 0.0);
+
+        let profile = centroid([&a, &b], 1);
+        assert_eq!(profile.len(), 1, "keeps the strongest words");
+        assert!(profile.contains_key("tokio") || profile.contains_key("async"));
+        assert!(centroid(std::iter::empty(), 5).is_empty());
     }
 
     #[test]

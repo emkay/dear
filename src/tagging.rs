@@ -5,11 +5,16 @@
 //! the user to accept or reject; a rule with `accept = true` applies its tag
 //! directly.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 
 use crate::config::{TagRule, Tags};
+use crate::db::Db;
 use crate::keywords;
+use crate::learn::{EXAMPLES_PER_TAG, Model};
 use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_name};
 
 struct Rule {
@@ -59,16 +64,23 @@ pub struct Tagger {
     categories: bool,
     /// Keyword suggestions per entry; 0 when off.
     max_keywords: usize,
+    /// Learned suggestions per entry; 0 when off.
+    max_learned: usize,
     rules: Vec<Rule>,
+    /// Learned profiles, and the `Db::tag_model_version` they were built at.
+    model: Mutex<Option<(i64, Arc<Model>)>>,
 }
 
 impl Default for Tagger {
-    /// The default config: feed categories and keywords on, no rules.
+    /// The default config: categories, keywords and learning on, no rules.
     fn default() -> Self {
+        let tags = Tags::default();
         Self {
             categories: true,
-            max_keywords: Tags::default().max_keywords,
+            max_keywords: tags.max_keywords,
+            max_learned: tags.max_learned,
             rules: Vec::new(),
+            model: Mutex::new(None),
         }
     }
 }
@@ -82,30 +94,35 @@ impl Tagger {
             .enumerate()
             .map(|(i, rule)| compile(rule).map_err(|e| anyhow!("tags.rules[{i}]: {e}")))
             .collect::<Result<_>>()?;
+        let enabled = |on: bool, max: usize| if on { max } else { 0 };
         Ok(Self {
             categories: config.categories,
-            max_keywords: if config.keywords {
-                config.max_keywords
-            } else {
-                0
-            },
+            max_keywords: enabled(config.keywords, config.max_keywords),
+            max_learned: enabled(config.learned, config.max_learned),
             rules,
+            model: Mutex::new(None),
         })
     }
 
     /// What `dear retag` recomputes for a stored entry: rule suggestions,
-    /// then keywords (given frequencies over `docs` entries).
+    /// then keywords and learned tags (given frequencies over `docs`
+    /// entries, and the learned `model`).
     pub fn retag_suggestions(
         &self,
         subject: &Subject<'_>,
-        df: &std::collections::HashMap<String, u32>,
+        df: &HashMap<String, u32>,
         docs: u32,
+        model: &Model,
     ) -> Vec<Suggestion> {
         let mut out = self.rule_suggestions(subject);
-        if self.max_keywords > 0 {
+        if self.uses_terms() {
             let terms = keywords::terms(subject.title, subject.content);
             let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
-            for s in self.keyword_suggestions(subject, &terms, lookup, docs) {
+            let more = self
+                .keyword_suggestions(subject, &terms, lookup, docs)
+                .into_iter()
+                .chain(self.learned_suggestions(model, &terms, lookup, docs));
+            for s in more {
                 push(&mut out, &s.tag, s.source, false);
             }
         }
@@ -115,6 +132,16 @@ impl Tagger {
     /// Keyword suggestions per entry; 0 when they are off.
     pub fn max_keywords(&self) -> usize {
         self.max_keywords
+    }
+
+    /// Learned suggestions per entry; 0 when they are off.
+    pub fn max_learned(&self) -> usize {
+        self.max_learned
+    }
+
+    /// Whether word counts are needed (keywords or learned suggestions).
+    pub fn uses_terms(&self) -> bool {
+        self.max_keywords > 0 || self.max_learned > 0
     }
 
     /// Keyword suggestions for an entry with `terms`, given document
@@ -138,9 +165,62 @@ impl Tagger {
             .collect()
     }
 
+    /// The learned model, rebuilt from `db` when the user's tags changed
+    /// since it was last built (cheap to call otherwise).
+    pub fn model(&self, db: &Db) -> Result<Arc<Model>> {
+        let version = db.tag_model_version()?;
+        let mut cache = self.model.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((v, model)) = cache.as_ref()
+            && *v == version
+        {
+            return Ok(Arc::clone(model));
+        }
+        let docs = db.keyword_docs()?;
+        let examples: Vec<(String, Vec<(String, u32)>)> = db
+            .training_examples(EXAMPLES_PER_TAG)?
+            .into_iter()
+            .map(|(tag, title, content)| (tag, keywords::terms(&title, &content)))
+            .collect();
+        let df = db.term_dfs(
+            examples
+                .iter()
+                .flat_map(|(_, t)| t.iter().map(|(w, _)| w.as_str())),
+        )?;
+        let model = Arc::new(Model::build(
+            &examples,
+            |w| df.get(w).copied().unwrap_or(0),
+            docs,
+        ));
+        *cache = Some((version, Arc::clone(&model)));
+        Ok(model)
+    }
+
+    /// Learned suggestions for an entry with `terms`.
+    pub fn learned_suggestions(
+        &self,
+        model: &Model,
+        terms: &[(String, u32)],
+        df: impl Fn(&str) -> u32,
+        docs: u32,
+    ) -> Vec<Suggestion> {
+        if self.max_learned == 0 || model.is_empty() {
+            return Vec::new();
+        }
+        let v = keywords::vector(terms, df, docs);
+        model
+            .suggest(&v, self.max_learned)
+            .into_iter()
+            .map(|(tag, _)| Suggestion {
+                tag,
+                source: TagSource::Learned,
+                accept: false,
+            })
+            .collect()
+    }
+
     /// Whether `dear retag` has anything to compute.
     pub fn has_work(&self) -> bool {
-        !self.rules.is_empty() || self.max_keywords > 0
+        !self.rules.is_empty() || self.uses_terms()
     }
 
     /// Suggestions for an entry: its categories (if enabled) and every rule
@@ -285,6 +365,8 @@ mod tests {
             categories: true,
             keywords: false,
             max_keywords: 0,
+            learned: false,
+            max_learned: 0,
             rules: vec![
                 rule("rust", r"(?i)\brust\b", &["title", "content"], false),
                 rule("releases", "/releases", &["feed"], true),
@@ -310,6 +392,8 @@ mod tests {
             categories: false,
             keywords: false,
             max_keywords: 0,
+            learned: false,
+            max_learned: 0,
             rules: vec![],
         })
         .unwrap();
@@ -322,6 +406,8 @@ mod tests {
             categories: false,
             keywords: false,
             max_keywords: 0,
+            learned: false,
+            max_learned: 0,
             rules: vec![rule("x", "a & b", &["content"], false)],
         })
         .unwrap();
@@ -334,6 +420,8 @@ mod tests {
             categories: false,
             keywords: false,
             max_keywords: 0,
+            learned: false,
+            max_learned: 0,
             rules: vec![rule("x", "href", &["content"], false)],
         })
         .unwrap();

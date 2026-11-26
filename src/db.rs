@@ -164,6 +164,16 @@ const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
      JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
 
+/// Note that the user's tagging changed (see `Db::tag_model_version`).
+fn bump_tag_model(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO counters (name, value) VALUES (?1, 1) \
+         ON CONFLICT (name) DO UPDATE SET value = value + 1",
+        [TAG_MODEL_VERSION],
+    )?;
+    Ok(())
+}
+
 /// Remove tags nothing uses any more. Tags with only rejected suggestions
 /// are kept, so the rejection is remembered.
 fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
@@ -263,6 +273,8 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
 
 const LIFETIME_READ: &str = "lifetime_read";
 const KEYWORD_DOCS: &str = "keyword_docs";
+/// Bumped whenever the user changes tags, so learned profiles are rebuilt.
+const TAG_MODEL_VERSION: &str = "tag_model_version";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -430,6 +442,7 @@ impl Db {
             )?;
         }
         prune_tags(&tx)?;
+        bump_tag_model(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -481,6 +494,7 @@ impl Db {
                 }
             },
         }
+        bump_tag_model(&tx)?;
         tx.commit()?;
         Ok(usize::try_from(n).unwrap_or_default())
     }
@@ -573,6 +587,7 @@ impl Db {
              ON CONFLICT (entry_id, tag_id) DO UPDATE SET state = excluded.state",
             params![entry_id, name, state.as_str(), source.as_str()],
         )?;
+        bump_tag_model(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -584,7 +599,8 @@ impl Db {
     pub fn retag(&self, suggest: impl Fn(&Subject<'_>) -> Vec<Suggestion>) -> Result<usize> {
         let tx = self.write_tx()?;
         tx.execute(
-            "DELETE FROM entry_tags WHERE state = 'suggested' AND source IN ('rule', 'keyword')",
+            "DELETE FROM entry_tags WHERE state = 'suggested' \
+             AND source IN ('rule', 'keyword', 'learned')",
             [],
         )?;
         let mut work = Vec::new();
@@ -799,6 +815,37 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// Changes whenever the user changes tags (feed tags, accepting or
+    /// rejecting entry tags, renaming), so learned profiles can be cached.
+    pub fn tag_model_version(&self) -> Result<i64> {
+        self.counter(TAG_MODEL_VERSION)
+    }
+
+    /// Examples for learned suggestions: `(tag, title, content)` for entries
+    /// with each tag, the most recent `per_tag` per tag. Entries count when
+    /// the tag was accepted on them, or through their feed if the tag is on
+    /// at least two feeds: a tag on one feed only describes that feed's
+    /// style, and would just suggest "looks like that feed".
+    pub fn training_examples(&self, per_tag: usize) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "WITH examples (tag_id, entry_id) AS ( \
+               SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
+               WHERE ft.tag_id IN \
+                 (SELECT tag_id FROM feed_tags GROUP BY tag_id HAVING COUNT(*) >= 2) \
+               UNION \
+               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted'), \
+             ranked AS ( \
+               SELECT t.name AS tag, e.title, e.content, ROW_NUMBER() OVER ( \
+                 PARTITION BY x.tag_id ORDER BY e.published DESC, e.id DESC) AS n \
+               FROM examples x JOIN tags t ON t.id = x.tag_id JOIN entries e ON e.id = x.entry_id) \
+             SELECT tag, title, content FROM ranked WHERE n <= ?1",
+        )?;
+        let rows = stmt.query_map([i64::try_from(per_tag).unwrap_or(i64::MAX)], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// How many documents the keyword frequencies are over.
@@ -1501,6 +1548,58 @@ mod tests {
             db.entry_tags(id("a")).unwrap().is_empty(),
             "stale rule suggestions go away"
         );
+    }
+
+    #[test]
+    fn training_examples_and_model_version() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        let c = db.add_feed("c", "C").unwrap();
+        for (f, g) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+            db.insert_entries(f.id, &[entry(&format!("{g}1")), entry(&format!("{g}2"))])
+                .unwrap();
+        }
+        let v0 = db.tag_model_version().unwrap();
+        db.set_feed_tags(a.id, &["shared".into(), "solo".into()])
+            .unwrap();
+        db.set_feed_tags(b.id, &["shared".into()]).unwrap();
+        let c1 = db.entries_for_feed(c.id).unwrap()[0].id;
+        db.set_entry_tag(c1, "picked", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(c1, "nope", TagState::Rejected, TagSource::User)
+            .unwrap();
+        assert!(
+            db.tag_model_version().unwrap() > v0,
+            "user tag changes bump the version"
+        );
+
+        let mut tags: Vec<String> = db
+            .training_examples(10)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect();
+        tags.sort();
+        assert_eq!(
+            tags,
+            vec!["picked", "shared", "shared", "shared", "shared"],
+            "a tag on one feed (solo) and rejected tags don't teach"
+        );
+        assert_eq!(
+            db.training_examples(1).unwrap().len(),
+            2,
+            "most recent per tag"
+        );
+
+        // Automatic suggestions don't change the version.
+        let v = db.tag_model_version().unwrap();
+        db.suggest_tags(
+            c.id,
+            &[("c2", vec![suggestion("x", TagSource::Rule, true)])],
+        )
+        .unwrap();
+        assert_eq!(db.tag_model_version().unwrap(), v);
     }
 
     #[test]

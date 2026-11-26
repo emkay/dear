@@ -217,7 +217,13 @@ fn main() -> Result<()> {
                 println!("no [[tags.rules]] and keywords are off; nothing to do");
             } else {
                 let (df, docs) = db.rebuild_term_index(dear::keywords::terms)?;
-                let n = db.retag(|s| tagger.retag_suggestions(s, &df, docs))?;
+                let lookup = |w: &str| df.get(w).copied().unwrap_or(0);
+                let model = if tagger.max_learned() > 0 {
+                    dear::learn::Model::from_db(&db, lookup, docs)?
+                } else {
+                    dear::learn::Model::default()
+                };
+                let n = db.retag(|s| tagger.retag_suggestions(s, &df, docs, &model))?;
                 println!(
                     "suggested or applied {n} tags ({docs} entries, {} words)",
                     df.len()

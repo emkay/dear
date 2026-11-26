@@ -280,11 +280,16 @@ pub fn store(
             let new = new_entries.len();
             // New entries join the keyword statistics before scoring, so a
             // word shared by two new entries counts as shared.
-            let keywords = tagger.max_keywords() > 0;
-            if keywords {
+            let uses_terms = tagger.uses_terms();
+            if uses_terms {
                 db.add_documents(new_entries.iter().map(|&i| entries[i].terms.as_slice()))?;
             }
             let docs = db.keyword_docs()?;
+            let model = if tagger.max_learned() > 0 && !new_entries.is_empty() {
+                Some(tagger.model(db)?)
+            } else {
+                None
+            };
             // Suggest tags for every listed entry, not just new ones, so
             // entries stored before a rule or category existed catch up.
             // Keywords only for new entries; `dear retag` covers the rest.
@@ -293,10 +298,14 @@ pub fn store(
                 let subject = Subject::new(feed, e);
                 let mut s = tagger.suggest(&subject);
                 plugins.suggest_tags(feed, e, &mut s);
-                if keywords && new_entries.contains(&i) {
+                if uses_terms && new_entries.contains(&i) {
                     let df = db.term_dfs(e.terms.iter().map(|(t, _)| t.as_str()))?;
                     let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
-                    for k in tagger.keyword_suggestions(&subject, &e.terms, lookup, docs) {
+                    let mut more = tagger.keyword_suggestions(&subject, &e.terms, lookup, docs);
+                    if let Some(model) = &model {
+                        more.extend(tagger.learned_suggestions(model, &e.terms, lookup, docs));
+                    }
+                    for k in more {
                         if !s.iter().any(|x| x.tag.eq_ignore_ascii_case(&k.tag)) {
                             s.push(k);
                         }
@@ -522,6 +531,8 @@ mod tests {
             categories: true,
             keywords: false,
             max_keywords: 0,
+            learned: false,
+            max_learned: 0,
             rules: vec![crate::config::TagRule {
                 tag: "rust".into(),
                 pattern: "(?i)rust".into(),
@@ -622,12 +633,89 @@ mod tests {
     }
 
     #[test]
+    fn learned_tags_are_suggested_for_similar_entries() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.com/rss", "").unwrap();
+        // A corpus of filler plus three entries the user tags "async".
+        let mut items = String::new();
+        for i in 0..25 {
+            items.push_str(&format!(
+                "<item><guid>f{i}</guid><title>Garden {i}</title><description>Soil water sun \
+                 seeds compost {i}.</description></item>"
+            ));
+        }
+        for g in ["a1", "a2", "a3"] {
+            items.push_str(&format!(
+                "<item><guid>{g}</guid><title>Futures</title><description>Executor future \
+                 waker poll executor future pinning {g}.</description></item>"
+            ));
+        }
+        let rss = format!("<rss version=\"2.0\"><channel><title>t</title>{items}</channel></rss>");
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
+        let tagger = Tagger::default();
+        refresh_feed(&mut db, &fetcher, &Registry::default(), &tagger, &feed).unwrap();
+        for e in db.entries_for_feed(feed.id).unwrap() {
+            if e.guid.starts_with('a') {
+                db.set_entry_tag(
+                    e.id,
+                    "async",
+                    crate::model::TagState::Accepted,
+                    crate::model::TagSource::User,
+                )
+                .unwrap();
+            }
+        }
+
+        // A new entry about the same things gets "async" suggested.
+        let new = "<rss version=\"2.0\"><channel><title>t</title><item><guid>n</guid>\
+            <title>Pinning</title><description>Poll the future; the waker wakes the executor. \
+            Future, executor, waker.</description></item><item><guid>g</guid>\
+            <title>Garden again</title><description>More soil and water and seeds and \
+            compost.</description></item></channel></rss>";
+        let fetcher =
+            FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, new.as_bytes().to_vec())));
+        refresh_feed(&mut db, &fetcher, &Registry::default(), &tagger, &feed).unwrap();
+        let entries = db.entries_for_feed(feed.id).unwrap();
+        let get = |g: &str| entries.iter().find(|e| e.guid == g).unwrap();
+        assert!(
+            get("n").suggested.contains(&"async".to_string()),
+            "{:?}",
+            get("n")
+        );
+        assert!(!get("g").suggested.contains(&"async".to_string()));
+        let source = db
+            .entry_tags(get("n").id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.tag == "async")
+            .unwrap()
+            .source;
+        assert_eq!(source, crate::model::TagSource::Learned);
+    }
+
+    #[test]
+    fn model_is_cached_until_tags_change() {
+        let db = Db::open_in_memory().unwrap();
+        let tagger = Tagger::default();
+        let first = tagger.model(&db).unwrap();
+        assert!(Arc::ptr_eq(&first, &tagger.model(&db).unwrap()), "cached");
+        let f = db.add_feed("u", "").unwrap();
+        db.set_feed_tags(f.id, &["x".into()]).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &tagger.model(&db).unwrap()),
+            "rebuilt after a tag change"
+        );
+    }
+
+    #[test]
     fn retag_backfills_keywords() {
         let mut db = Db::open_in_memory().unwrap();
         let feed = db.add_feed("https://example.com/rss", "").unwrap();
         // Store entries with keywords off, then retag with them on.
         let off = Tagger::new(&crate::config::Tags {
             keywords: false,
+            learned: false,
             ..Default::default()
         })
         .unwrap();
@@ -640,7 +728,9 @@ mod tests {
         let on = Tagger::default();
         let (df, docs) = db.rebuild_term_index(keywords::terms).unwrap();
         assert_eq!((docs, df.get("tokio").copied()), (27, Some(2)));
-        db.retag(|s| on.retag_suggestions(s, &df, docs)).unwrap();
+        let model = crate::learn::Model::default();
+        db.retag(|s| on.retag_suggestions(s, &df, docs, &model))
+            .unwrap();
         let t2 = db
             .entries_for_feed(feed.id)
             .unwrap()

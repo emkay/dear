@@ -106,6 +106,10 @@ pub struct Tags {
     pub keywords: bool,
     /// At most this many keyword suggestions per entry (0 turns them off).
     pub max_keywords: usize,
+    /// Suggest tags you've used on similar entries.
+    pub learned: bool,
+    /// At most this many learned suggestions per entry (0 turns them off).
+    pub max_learned: usize,
     pub rules: Vec<TagRule>,
 }
 
@@ -115,6 +119,8 @@ impl Default for Tags {
             categories: true,
             keywords: true,
             max_keywords: 3,
+            learned: true,
+            max_learned: 2,
             rules: Vec::new(),
         }
     }
@@ -196,6 +202,9 @@ impl Config {
         }
         if config.tags.max_keywords > 10 {
             bail!("tags.max_keywords must be at most 10");
+        }
+        if config.tags.max_learned > 5 {
+            bail!("tags.max_learned must be at most 5");
         }
         crate::tagging::Tagger::new(&config.tags)?;
         // An invalid strftime specifier would make every date render panic.

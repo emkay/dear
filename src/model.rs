@@ -79,6 +79,8 @@ pub enum TagSource {
     Rule,
     /// A frequent but distinctive word (`[tags] keywords`).
     Keyword,
+    /// Similar to entries you gave this tag (`[tags] learned`).
+    Learned,
     /// A plugin.
     Plugin,
     /// Added by the user.
@@ -91,6 +93,7 @@ impl TagSource {
             TagSource::Category => "category",
             TagSource::Rule => "rule",
             TagSource::Keyword => "keyword",
+            TagSource::Learned => "learned",
             TagSource::Plugin => "plugin",
             TagSource::User => "user",
         }
@@ -101,6 +104,7 @@ impl TagSource {
             "category" => TagSource::Category,
             "rule" => TagSource::Rule,
             "keyword" => TagSource::Keyword,
+            "learned" => TagSource::Learned,
             "plugin" => TagSource::Plugin,
             _ => TagSource::User,
         }

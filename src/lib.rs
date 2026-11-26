@@ -6,6 +6,7 @@ pub mod db;
 pub mod feed;
 pub mod keys;
 pub mod keywords;
+pub mod learn;
 pub mod model;
 pub mod opml;
 pub mod plugin;
