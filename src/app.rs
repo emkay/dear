@@ -60,6 +60,7 @@ pub enum FeedRow {
         name: String,
         unread: i64,
         total: i64,
+        collapsed: bool,
     },
     Feed(FeedSummary),
 }
@@ -73,8 +74,8 @@ enum Key {
 }
 
 /// Group feeds (already sorted unfiled-first, then by folder) under folder
-/// header rows.
-fn feed_rows(feeds: &[FeedSummary]) -> Vec<FeedRow> {
+/// header rows, leaving out the feeds of `collapsed` folders.
+fn feed_rows(feeds: &[FeedSummary], collapsed: &HashSet<String>) -> Vec<FeedRow> {
     let mut rows = Vec::new();
     let mut current: Option<&str> = None;
     for s in feeds {
@@ -90,10 +91,13 @@ fn feed_rows(feeds: &[FeedSummary]) -> Vec<FeedRow> {
                 name: name.to_string(),
                 unread,
                 total,
+                collapsed: collapsed.contains(name),
             });
         }
         current = folder;
-        rows.push(FeedRow::Feed(s.clone()));
+        if folder.is_none_or(|name| !collapsed.contains(name)) {
+            rows.push(FeedRow::Feed(s.clone()));
+        }
     }
     rows
 }
@@ -154,6 +158,9 @@ pub enum Action {
     RefreshAll,
     ToggleRead,
     ToggleStar,
+    /// Collapse / expand the folder under the cursor, or every folder.
+    ToggleFold,
+    ToggleFoldAll,
     MarkAllRead,
     OpenLink,
     Filter,
@@ -211,6 +218,8 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::RefreshAll,
         KeyCode::Char('m') => Action::ToggleRead,
         KeyCode::Char('f') => Action::ToggleStar,
+        KeyCode::Char('z') => Action::ToggleFold,
+        KeyCode::Char('Z') => Action::ToggleFoldAll,
         KeyCode::Char('M') => Action::MarkAllRead,
         KeyCode::Char('o') => Action::OpenLink,
         KeyCode::Char('/') => Action::Filter,
@@ -358,7 +367,13 @@ impl App {
                 }),
             }
         }
-        self.rows = feed_rows(&self.feeds);
+        // While filtering, show every match even inside collapsed folders.
+        let collapsed = if self.filter.is_empty() {
+            self.db.collapsed_folders()?
+        } else {
+            HashSet::new()
+        };
+        self.rows = feed_rows(&self.feeds, &collapsed);
         let found = select.and_then(|key| match (self.view(), key) {
             (View::Feeds, Key::Folder(name)) => self
                 .rows
@@ -432,6 +447,16 @@ impl App {
         match self.view() {
             View::Folder { name } => Some(name.clone()),
             _ => self.selected_folder_row().map(str::to_string),
+        }
+    }
+
+    /// In the feed list: the selected folder row's name, or the folder of
+    /// the selected feed.
+    fn folder_at_cursor(&self) -> Option<String> {
+        match (self.view(), self.rows.get(self.selected)?) {
+            (View::Feeds, FeedRow::Folder { name, .. }) => Some(name.clone()),
+            (View::Feeds, FeedRow::Feed(s)) => s.feed.folder.clone(),
+            _ => None,
         }
     }
 
@@ -706,6 +731,33 @@ impl App {
                     self.db.set_starred(id, !starred)?;
                     self.reload()?;
                 }
+            }
+            Action::ToggleFold | Action::ToggleFoldAll if self.view() != &View::Feeds => {}
+            Action::ToggleFold => match self.folder_at_cursor() {
+                Some(name) => {
+                    let collapsed = self.db.collapsed_folders()?.contains(&name);
+                    self.db.set_collapsed(&name, !collapsed)?;
+                    // Collapsing from a feed row moves the cursor to its folder.
+                    self.load(Some(Key::Folder(name)))?;
+                }
+                None => self.status = Some("not in a folder".into()),
+            },
+            Action::ToggleFoldAll => {
+                let folders: HashSet<String> = self
+                    .feeds
+                    .iter()
+                    .filter_map(|s| s.feed.folder.clone())
+                    .collect();
+                // Collapse everything unless it already is; then expand all.
+                let collapse = folders != self.db.collapsed_folders()?;
+                for name in &folders {
+                    self.db.set_collapsed(name, collapse)?;
+                }
+                let keep = match (collapse, self.folder_at_cursor()) {
+                    (true, Some(name)) => Some(Key::Folder(name)),
+                    _ => self.selected_key(),
+                };
+                self.load(keep)?;
             }
             Action::MarkAllRead => {
                 if let Some(name) = self.current_folder() {
@@ -1160,6 +1212,7 @@ mod tests {
                 name,
                 unread,
                 total,
+                ..
             } => format!("{name} {unread}/{total}"),
             FeedRow::Feed(s) => s.feed.id.to_string(),
         };
@@ -1270,6 +1323,76 @@ mod tests {
             app.db.feed(a.id).unwrap().unwrap().folder.as_deref(),
             Some("News")
         );
+    }
+
+    #[test]
+    fn collapse_and_expand_folders() {
+        let (mut app, _, [a, _]) = app_with_folders();
+        let shown = |app: &App| -> Vec<String> {
+            app.rows
+                .iter()
+                .map(|r| match r {
+                    FeedRow::Folder {
+                        name, collapsed, ..
+                    } => format!("{}{name}", if *collapsed { "+" } else { "-" }),
+                    FeedRow::Feed(s) => s.feed.title.clone(),
+                })
+                .collect()
+        };
+        assert_eq!(shown(&app), vec!["Sample Feed", "-Tech", "A", "B"]);
+
+        // z on a feed collapses its folder and moves the cursor there.
+        app.selected = 2;
+        app.handle_key(key('z'));
+        assert_eq!(shown(&app), vec!["Sample Feed", "+Tech"]);
+        assert_eq!(app.selected, 1);
+        assert!(
+            app.db.collapsed_folders().unwrap().contains("Tech"),
+            "persisted"
+        );
+        assert!(
+            matches!(&app.rows[1], FeedRow::Folder { unread: 2, .. }),
+            "counts still shown when collapsed"
+        );
+
+        // A collapsed folder still opens.
+        app.handle_key(key('l'));
+        assert_eq!(app.entries.len(), 2);
+        app.handle_key(key('h'));
+
+        // Filtering shows matches inside collapsed folders.
+        app.handle_key(key('/'));
+        type_str(&mut app, "a");
+        assert!(shown(&app).contains(&"A".to_string()));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(shown(&app), vec!["Sample Feed", "+Tech"]);
+
+        app.handle_key(key('z'));
+        assert_eq!(shown(&app), vec!["Sample Feed", "-Tech", "A", "B"]);
+
+        // z on an unfiled feed does nothing.
+        app.selected = 0;
+        app.handle_key(key('z'));
+        assert_eq!(app.status.as_deref(), Some("not in a folder"));
+
+        // Z collapses all, then expands all; the cursor follows its folder.
+        let b_row = 3;
+        app.selected = b_row;
+        app.db.set_folder(a.id, Some("Other")).unwrap();
+        app.reload().unwrap();
+        app.handle_key(key('Z'));
+        assert_eq!(shown(&app), vec!["Sample Feed", "+Other", "+Tech"]);
+        assert!(matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Tech"));
+        app.handle_key(key('Z'));
+        assert_eq!(
+            shown(&app),
+            vec!["Sample Feed", "-Other", "A", "-Tech", "B"]
+        );
+
+        // Not a feed-list key elsewhere.
+        app.handle_key(key('1'));
+        app.handle_key(key('Z'));
+        assert!(app.db.collapsed_folders().unwrap().is_empty());
     }
 
     #[test]

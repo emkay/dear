@@ -25,6 +25,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
 | `a` / `e` / `d`         | add / edit / delete feed      |
 | `e` on a folder         | rename folder (empty removes) |
+| `z` / `Z`               | collapse / expand folder / all |
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
@@ -47,7 +48,9 @@ While the TUI is open, feeds not fetched for `general.refresh_interval_mins`
 Each feed can be in one folder, set with the Folder field when adding or
 editing a feed. The Feeds tab groups feeds under folder rows: open a folder to
 read all its feeds together, and `r` / `M` on a folder refresh / mark read all
-of them. OPML import and export keep folders; with nested OPML folders, a feed
+of them. `z` collapses or expands a folder (also from one of its feeds) and `Z`
+does all of them; collapsed folders are remembered. OPML import and export keep
+folders; with nested OPML folders, a feed
 goes in the innermost one.
 
 ## Plugins

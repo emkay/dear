@@ -156,7 +156,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             View::Dashboard => {
                 "j/k move  l open  m toggle read  / filter  s search  R refresh all  ? help"
             }
-            View::Feeds => "j/k move  l open  a add  e edit  d delete  / filter  ? help",
+            View::Feeds => {
+                "j/k move  l open  a add  e edit  d delete  z fold  Z fold all  / filter  ? help"
+            }
             View::Entries { .. } => {
                 "j/k move  l open  h back  m toggle read  M mark all  / filter  ? help"
             }
@@ -263,10 +265,12 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                     name,
                     unread,
                     total,
+                    collapsed,
                 } => {
                     spans.extend(counts(*unread, *total));
+                    let arrow = if *collapsed { "▸" } else { "▾" };
                     spans.push(Span::styled(
-                        format!("▸ {name}"),
+                        format!("{arrow} {name}"),
                         Style::new().bold().blue(),
                     ));
                 }
@@ -358,6 +362,7 @@ fn draw_help(frame: &mut Frame) {
         ("Tab, 1, 2, 3", "dashboard / feeds / starred"),
         ("a", "add feed"),
         ("e", "edit feed / rename folder"),
+        ("z / Z", "collapse / expand folder / all"),
         ("d", "delete feed"),
         ("r / R", "refresh feed / all"),
         ("m", "toggle read"),
@@ -457,7 +462,13 @@ mod tests {
         app.db.set_folder(feed.id, Some("Tech")).unwrap();
         app.reload().unwrap();
         let s = screen(&mut app);
+        assert!(s.contains("▾ Tech"), "{s}");
+        app.db.set_collapsed("Tech", true).unwrap();
+        app.reload().unwrap();
+        let s = screen(&mut app);
         assert!(s.contains("▸ Tech"), "{s}");
+        assert_eq!(app.rows.len(), 1, "collapsed feeds hidden: {s}");
+        app.db.set_collapsed("Tech", false).unwrap();
 
         app.perform(crate::app::Action::Filter).unwrap();
         app.filter = "nomatch".into();

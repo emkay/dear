@@ -1,5 +1,6 @@
 //! SQLite persistence.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -45,6 +46,10 @@ CREATE INDEX entries_starred ON entries(starred) WHERE starred = 1;
     // 3: folders
     r#"
 ALTER TABLE feeds ADD COLUMN folder TEXT;
+"#,
+    // 4: collapsed folders in the feed list
+    r#"
+CREATE TABLE collapsed_folders (name TEXT PRIMARY KEY);
 "#,
 ];
 
@@ -238,12 +243,44 @@ impl Db {
     }
 
     /// Move every feed in folder `old` to `new` (`None` or blank: no folder).
-    /// Renaming onto an existing folder merges the two.
+    /// Renaming onto an existing folder merges the two. A collapsed folder
+    /// stays collapsed under its new name.
     pub fn rename_folder(&self, old: &str, new: Option<&str>) -> Result<usize> {
-        Ok(self.conn.execute(
+        let new = folder_name(new);
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE feeds SET folder = ?2 WHERE folder = ?1",
-            params![old, folder_name(new)],
-        )?)
+            params![old, new],
+        )?;
+        let was_collapsed = tx.execute("DELETE FROM collapsed_folders WHERE name = ?1", [old])? > 0;
+        if let (true, Some(new)) = (was_collapsed, new) {
+            tx.execute(
+                "INSERT OR IGNORE INTO collapsed_folders (name) VALUES (?1)",
+                [new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Names of collapsed folders that still contain feeds.
+    pub fn collapsed_folders(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM collapsed_folders \
+             WHERE name IN (SELECT folder FROM feeds WHERE folder IS NOT NULL)",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_collapsed(&self, folder: &str, collapsed: bool) -> Result<()> {
+        let sql = if collapsed {
+            "INSERT OR IGNORE INTO collapsed_folders (name) VALUES (?1)"
+        } else {
+            "DELETE FROM collapsed_folders WHERE name = ?1"
+        };
+        self.conn.execute(sql, [folder])?;
+        Ok(())
     }
 
     pub fn record_fetch(&self, id: i64, title: Option<&str>, error: Option<&str>) -> Result<()> {
@@ -614,6 +651,36 @@ mod tests {
         assert_eq!(db.entries_for_folder("News").unwrap().len(), 3, "merged");
         db.rename_folder("News", Some("")).unwrap();
         assert!(db.feeds().unwrap().iter().all(|f| f.folder.is_none()));
+    }
+
+    #[test]
+    fn collapsed_folders() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        db.set_folder(a.id, Some("Tech")).unwrap();
+        db.set_collapsed("Tech", true).unwrap();
+        db.set_collapsed("Tech", true).unwrap();
+        db.set_collapsed("Gone", true).unwrap();
+        let names = |db: &Db| {
+            let mut v: Vec<_> = db.collapsed_folders().unwrap().into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            names(&db),
+            vec!["Tech"],
+            "folders without feeds are ignored"
+        );
+
+        db.rename_folder("Tech", Some("Rust")).unwrap();
+        assert_eq!(names(&db), vec!["Rust"], "rename keeps it collapsed");
+        db.rename_folder("Rust", None).unwrap();
+        assert!(names(&db).is_empty());
+
+        db.set_folder(a.id, Some("Tech")).unwrap();
+        db.set_collapsed("Tech", true).unwrap();
+        db.set_collapsed("Tech", false).unwrap();
+        assert!(names(&db).is_empty());
     }
 
     #[test]
