@@ -127,6 +127,12 @@ CREATE TABLE term_df (
     df   INTEGER NOT NULL
 ) WITHOUT ROWID;
 "#,
+    // 12: a covering index for the per-reload counts (stats, feed and tag
+    // summaries), so they read the index instead of whole rows with their
+    // content.
+    r#"
+CREATE INDEX entries_counts ON entries(feed_id, read, starred, archived);
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -267,8 +273,9 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
+/// Columns of an entry; `{content}` is the content column, or `''` for lists.
 const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.guid, e.title, \
-     e.link, e.author, e.published, e.content, e.read, e.starred, e.archived \
+     e.link, e.author, e.published, {content} AS content, e.read, e.starred, e.archived \
      FROM entries e JOIN feeds f ON f.id = e.feed_id";
 
 const LIFETIME_READ: &str = "lifetime_read";
@@ -503,15 +510,18 @@ impl Db {
     /// over the entries it covers, sorted by name.
     pub fn tag_summaries(&self) -> Result<Vec<TagSummary>> {
         let mut stmt = self.conn.prepare(
-            "WITH tagged (tag_id, entry_id) AS ( \
-               SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
+            // `read` comes along in `tagged`, so the feed side is answered
+            // from the `entries_counts` index without touching rows.
+            "WITH tagged (tag_id, entry_id, read) AS ( \
+               SELECT ft.tag_id, e.id, e.read FROM feed_tags ft \
+                 JOIN entries e ON e.feed_id = ft.feed_id \
                UNION \
-               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted') \
-             SELECT t.name, t.collapsed, COUNT(e.id), \
-               COALESCE(SUM(CASE WHEN e.read = 0 THEN 1 ELSE 0 END), 0) \
+               SELECT et.tag_id, et.entry_id, e.read FROM entry_tags et \
+                 JOIN entries e ON e.id = et.entry_id WHERE et.state = 'accepted') \
+             SELECT t.name, t.collapsed, COUNT(tagged.entry_id), \
+               COALESCE(SUM(CASE WHEN tagged.read = 0 THEN 1 ELSE 0 END), 0) \
              FROM tags t \
                LEFT JOIN tagged ON tagged.tag_id = t.id \
-               LEFT JOIN entries e ON e.id = tagged.entry_id \
              WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
                 OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id AND state = 'accepted') \
              GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
@@ -936,22 +946,27 @@ impl Db {
         Ok(n)
     }
 
+    /// One entry, with its content.
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
         Ok(self.query_entries("WHERE e.id = ?1", [id], Some(id))?.pop())
     }
 
     /// Run an entry query (`tail` follows the SELECT), with tags attached.
-    /// `only` limits the tag lookup to one entry.
+    /// `single` is a query for one entry: its content is loaded and the tag
+    /// lookup limited to it. Lists (`None`) leave `content` empty: they
+    /// never show it, and loading it for every row was most of a reload.
     fn query_entries<P: rusqlite::Params>(
         &self,
         tail: &str,
         params: P,
-        only: Option<i64>,
+        single: Option<i64>,
     ) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(&format!("{ENTRY_SELECT} {tail}"))?;
+        let content = if single.is_some() { "e.content" } else { "''" };
+        let select = ENTRY_SELECT.replace("{content}", content);
+        let mut stmt = self.conn.prepare(&format!("{select} {tail}"))?;
         let rows = stmt.query_map(params, entry_from_row)?;
         let mut entries: Vec<Entry> = rows.collect::<rusqlite::Result<_>>()?;
-        self.attach_entry_tags(&mut entries, only)?;
+        self.attach_entry_tags(&mut entries, single)?;
         Ok(entries)
     }
 
@@ -1536,6 +1551,85 @@ mod tests {
         // Renaming onto another tag merges entry tags too.
         db.rename_tag("solo", Some("rust")).unwrap();
         assert_eq!(db.entry(b1.id).unwrap().unwrap().tags, vec!["rust"]);
+    }
+
+    #[test]
+    fn tag_counts_match_the_tag_views() {
+        // Overlapping feed tags, entry tags on tagged and untagged feeds,
+        // and a mix of read states: every tag's counts must equal what
+        // opening the tag shows.
+        let mut db = Db::open_in_memory().unwrap();
+        let mut all = Vec::new();
+        for f in 0..4 {
+            let feed = db.add_feed(&format!("u{f}"), &format!("F{f}")).unwrap();
+            let tags: Vec<String> = ["a", "b", "c"]
+                .iter()
+                .take(f)
+                .map(|t| t.to_string())
+                .collect();
+            db.set_feed_tags(feed.id, &tags).unwrap();
+            let entries: Vec<NewEntry> = (0..5).map(|i| entry(&format!("{f}-{i}"))).collect();
+            db.insert_entries(feed.id, &entries).unwrap();
+            all.extend(db.entries_for_feed(feed.id).unwrap());
+        }
+        for (i, e) in all.iter().enumerate() {
+            if i % 3 == 0 {
+                db.set_read(e.id, true).unwrap();
+            }
+            if i % 4 == 0 {
+                db.set_entry_tag(e.id, "a", TagState::Accepted, TagSource::User)
+                    .unwrap();
+            }
+            if i % 7 == 0 {
+                db.set_entry_tag(e.id, "solo", TagState::Accepted, TagSource::User)
+                    .unwrap();
+            }
+            if i % 5 == 0 {
+                db.set_entry_tag(e.id, "b", TagState::Suggested, TagSource::Rule)
+                    .unwrap();
+            }
+        }
+        let sums = db.tag_summaries().unwrap();
+        assert_eq!(sums.len(), 4);
+        for t in sums {
+            let entries = db.entries_for_tag(&t.name).unwrap();
+            let unread = entries.iter().filter(|e| !e.read).count() as i64;
+            assert_eq!(
+                (t.total, t.unread),
+                (entries.len() as i64, unread),
+                "{}",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn lists_skip_content_but_entry_loads_it() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(f.id, &[entry("1")]).unwrap();
+        let listed = &db.inbox_entries().unwrap()[0];
+        assert_eq!(listed.content, "");
+        assert_eq!(db.entry(listed.id).unwrap().unwrap().content, "<p>hi</p>");
+    }
+
+    #[test]
+    fn counts_use_the_covering_index() {
+        let db = Db::open_in_memory().unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("; ")
+        };
+        let stats = plan("SELECT COUNT(*), SUM(read), SUM(starred), SUM(archived) FROM entries");
+        assert!(stats.contains("COVERING INDEX entries_counts"), "{stats}");
+        let per_feed = plan(
+            "SELECT e.feed_id, SUM(e.read) FROM feeds f LEFT JOIN entries e ON e.feed_id = f.id GROUP BY f.id",
+        );
+        assert!(per_feed.contains("entries_counts"), "{per_feed}");
     }
 
     #[test]

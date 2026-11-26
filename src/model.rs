@@ -41,7 +41,8 @@ pub struct Entry {
     pub link: Option<String>,
     pub author: Option<String>,
     pub published: Option<DateTime<Utc>>,
-    /// HTML (or plain text) body.
+    /// HTML (or plain text) body. Only loaded by `Db::entry`; empty in
+    /// lists, which never show it.
     pub content: String,
     pub read: bool,
     pub starred: bool,
