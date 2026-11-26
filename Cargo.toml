@@ -2,6 +2,13 @@
 name = "dear"
 version = "0.1.0"
 edition = "2024"
+# let-chains on edition 2024
+rust-version = "1.88"
+description = "A terminal RSS / Atom reader"
+license = "MIT"
+readme = "README.md"
+keywords = ["rss", "atom", "feed", "reader", "tui"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -16,6 +23,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 ureq = "3.5.2"
+url = "2.5.9"
 
 [dev-dependencies]
 tempfile = "3.27.0"

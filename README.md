@@ -128,3 +128,7 @@ cargo fmt
 - `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
 - `ui.rs` – rendering; `tui.rs` – event loop
+
+## License
+
+MIT; see [LICENSE](LICENSE).

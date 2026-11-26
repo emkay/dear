@@ -58,6 +58,8 @@ pub struct Stats {
     pub unread: i64,
     pub read: i64,
     pub starred: i64,
+    /// Entries on the dashboard (not archived).
+    pub inbox: i64,
     /// Lifetime number of times an entry was marked read (never decreases).
     pub lifetime_read: i64,
 }

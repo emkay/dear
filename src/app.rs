@@ -185,6 +185,9 @@ pub struct App {
     pub keymap: Keymap,
     /// Navigation stack; the last element is the current view.
     pub stack: Vec<View>,
+    /// For each view below the top, the row its cursor was on, restored when
+    /// returning to it (one shorter than `stack`).
+    cursors: Vec<Option<Key>>,
     pub mode: Mode,
     pub selected: usize,
     /// Narrows the current list; empty means no filter. Cleared when moving
@@ -219,6 +222,7 @@ impl App {
             config,
             keymap,
             stack: vec![View::Dashboard],
+            cursors: Vec::new(),
             mode: Mode::Normal,
             selected: 0,
             filter: String::new(),
@@ -414,40 +418,44 @@ impl App {
     }
 
     fn push(&mut self, view: View) -> Result<()> {
+        let cursor = self.selected_key();
+        self.push_with_cursor(view, cursor)
+    }
+
+    /// Push `view`, remembering `cursor` as the row to return to below it.
+    fn push_with_cursor(&mut self, view: View, cursor: Option<Key>) -> Result<()> {
         if !matches!(view, View::Reader { .. }) {
             self.filter.clear();
         }
+        self.cursors.push(cursor);
         self.stack.push(view);
         self.scroll = 0;
         self.load(None)
     }
 
+    /// Remove the top view without loading the one below; returns the
+    /// cursor saved for the view below.
+    fn pop_view(&mut self) -> Option<Key> {
+        let left = self.stack.pop();
+        // Filters belong to a list; reading keeps the list's filter.
+        if !matches!(left, Some(View::Reader { .. })) {
+            self.filter.clear();
+        }
+        self.cursors.pop().flatten()
+    }
+
     fn pop(&mut self) -> Result<()> {
         if self.stack.len() > 1 {
-            // Put the cursor back on the item we came from.
-            let came_from = match self.stack.pop() {
-                Some(View::Reader { entry_id }) => Some(Key::Id(entry_id)),
-                Some(View::Entries { feed_id }) => {
-                    self.filter.clear();
-                    Some(Key::Id(feed_id))
-                }
-                Some(View::Folder { name }) => {
-                    self.filter.clear();
-                    Some(Key::Folder(name))
-                }
-                _ => {
-                    self.filter.clear();
-                    None
-                }
-            };
+            let cursor = self.pop_view();
             self.reader = None;
-            self.load(came_from)?;
+            self.load(cursor)?;
         }
         Ok(())
     }
 
     fn switch_root(&mut self, view: View) -> Result<()> {
         self.stack = vec![view];
+        self.cursors.clear();
         self.selected = 0;
         self.filter.clear();
         self.reader = None;
@@ -514,12 +522,15 @@ impl App {
                 KeyCode::Enter => {
                     let query = query.trim().to_string();
                     if !query.is_empty() {
-                        // A new search replaces the current results.
-                        if matches!(self.view(), View::Search { .. }) {
-                            self.stack.pop();
-                        }
+                        // A new search replaces the current results, and
+                        // still returns to where the first search started.
+                        let cursor = if matches!(self.view(), View::Search { .. }) {
+                            self.pop_view()
+                        } else {
+                            self.selected_key()
+                        };
                         self.selected = 0;
-                        self.push(View::Search { query })?;
+                        self.push_with_cursor(View::Search { query }, cursor)?;
                     }
                 }
                 _ => {
@@ -711,10 +722,14 @@ impl App {
                 if let Some(&Entry { id, archived, .. }) = self.current_entry() {
                     self.db.set_archived(&[id], !archived)?;
                     self.status = Some(if archived { "un-archived" } else { "archived" }.into());
-                    if in_reader {
-                        // Done with this one: back to the list, where the
-                        // cursor lands on the next entry.
+                    if in_reader && !archived {
+                        // Done with this one: back to the list, on the entry
+                        // after it. (The dashboard drops it, which already
+                        // leaves the cursor there; other lists keep it.)
                         self.pop()?;
+                        if self.selected_key() == Some(Key::Id(id)) {
+                            self.perform(Action::Down)?;
+                        }
                     } else {
                         self.reload()?;
                     }
@@ -759,10 +774,12 @@ impl App {
                 None => self.status = Some("not in a folder".into()),
             },
             Action::ToggleFoldAll => {
+                // All folders, not just those matching an active filter.
                 let folders: HashSet<String> = self
-                    .feeds
-                    .iter()
-                    .filter_map(|s| s.feed.folder.clone())
+                    .db
+                    .feeds()?
+                    .into_iter()
+                    .filter_map(|f| f.folder)
                     .collect();
                 // Collapse everything unless it already is; then expand all.
                 let collapse = folders != self.db.collapsed_folders()?;
@@ -812,8 +829,9 @@ impl App {
                     Some(FeedRow::Feed(s)) => View::Entries { feed_id: s.feed.id },
                     None => return Ok(()),
                 };
+                let cursor = self.selected_key();
                 self.selected = 0;
-                self.push(view)?;
+                self.push_with_cursor(view, cursor)?;
             }
             View::Dashboard
             | View::Starred
@@ -855,7 +873,7 @@ impl App {
         let entry_id = self.entries[i].id;
         self.selected = i;
         self.mark_read(entry_id, true)?;
-        self.stack.pop();
+        self.pop_view();
         self.push(View::Reader { entry_id })
     }
 
@@ -913,7 +931,7 @@ impl App {
         }
         let n = self.db.delete_old_read(cutoff)?;
         if n > 0 {
-            self.status = Some(format!("cleaned up {n} old read entries"));
+            self.status = Some(format!("cleaned up {n} old archived entries"));
             self.reload()?;
         }
         Ok(Some(n))
@@ -958,7 +976,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::{SAMPLE_RSS, parse};
+    use crate::feed::{SAMPLE_RSS, TEST_URL, parse};
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::from(KeyCode::Char(c))
@@ -972,7 +990,7 @@ mod tests {
     fn app_with_feed() -> (App, Feed) {
         let mut app = app();
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         (app, feed)
     }
@@ -990,7 +1008,7 @@ mod tests {
         config.keys.insert("down".into(), vec!["x".into()]);
         let mut app = App::new(db, Registry::default(), config).unwrap();
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         app.handle_key(key('j'));
         assert_eq!(app.selected, 0, "j no longer moves down");
@@ -1058,6 +1076,10 @@ mod tests {
         app.handle_key(key('h'));
         assert_eq!(app.view(), &View::Dashboard);
         assert_eq!(app.entries.len(), 2, "read entries stay on the dashboard");
+        assert_eq!(
+            app.stats.inbox, 2,
+            "the tab counts the inbox, not just unread"
+        );
         assert!(app.entries[0].read);
         assert_eq!(app.stats.unread, 1);
         assert_eq!(app.stats.lifetime_read, 1);
@@ -1120,7 +1142,8 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         let more = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>c</guid><title>C</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(more.as_bytes())).unwrap();
+        app.apply_fetch(&feed, parse(more.as_bytes(), TEST_URL))
+            .unwrap();
         assert_eq!(app.entries.len(), 3);
         app.handle_key(key('j'));
         let next = app.entries[2].id;
@@ -1156,6 +1179,46 @@ mod tests {
     }
 
     #[test]
+    fn archiving_from_a_feed_reader_moves_to_the_next_entry() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('2'));
+        app.handle_key(key('l'));
+        let ids: Vec<_> = app.entries.iter().map(|e| e.id).collect();
+        app.handle_key(key('l'));
+        app.handle_key(key('x'));
+        assert!(matches!(app.view(), View::Entries { .. }));
+        assert_eq!(app.entries[app.selected].id, ids[1], "on the next entry");
+        assert!(
+            app.entries[0].archived,
+            "still listed in the feed, archived"
+        );
+
+        // Un-archiving from the reader keeps you reading.
+        app.selected = 0;
+        app.handle_key(key('l'));
+        app.handle_key(key('x'));
+        assert!(matches!(app.view(), View::Reader { .. }));
+        assert!(!app.reader.as_ref().unwrap().entry.archived);
+        assert_eq!(app.status.as_deref(), Some("un-archived"));
+    }
+
+    #[test]
+    fn leaving_search_restores_the_cursor() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('j'));
+        let on = app.entries[1].id;
+        for query in ["post", "o"] {
+            app.handle_key(key('s'));
+            type_str(&mut app, query);
+            app.handle_key(KeyEvent::from(KeyCode::Enter));
+            app.handle_key(key('g'));
+        }
+        app.handle_key(key('h'));
+        assert_eq!(app.view(), &View::Dashboard);
+        assert_eq!(app.entries[app.selected].id, on);
+    }
+
+    #[test]
     fn archive_all_confirms_and_respects_filter() {
         let (mut app, _) = app_with_feed();
         app.handle_key(key('/'));
@@ -1187,7 +1250,8 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         let c = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>c</guid><title>C</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(c.as_bytes())).unwrap();
+        app.apply_fetch(&feed, parse(c.as_bytes(), TEST_URL))
+            .unwrap();
         let c_id = app.entries.iter().find(|e| e.title == "C").unwrap().id;
         app.db.set_read(c_id, true).unwrap();
         app.reload().unwrap();
@@ -1387,8 +1451,10 @@ mod tests {
                  <item><guid>{g}</guid><title>{g}</title></item></channel></rss>"
             )
         };
-        app.apply_fetch(&a, parse(item("a1").as_bytes())).unwrap();
-        app.apply_fetch(&b, parse(item("b1").as_bytes())).unwrap();
+        app.apply_fetch(&a, parse(item("a1").as_bytes(), TEST_URL))
+            .unwrap();
+        app.apply_fetch(&b, parse(item("b1").as_bytes(), TEST_URL))
+            .unwrap();
         app.handle_key(key('2'));
         (app, unfiled, [a, b])
     }
@@ -1585,6 +1651,21 @@ mod tests {
     }
 
     #[test]
+    fn fold_all_while_filtering_toggles() {
+        let (mut app, _, _) = app_with_folders();
+        app.handle_key(key('/'));
+        type_str(&mut app, "a");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(key('Z'));
+        assert!(app.db.collapsed_folders().unwrap().contains("Tech"));
+        app.handle_key(key('Z'));
+        assert!(
+            app.db.collapsed_folders().unwrap().is_empty(),
+            "second Z expands"
+        );
+    }
+
+    #[test]
     fn filter_matches_folder_name() {
         let (mut app, _, _) = app_with_folders();
         app.handle_key(key('/'));
@@ -1620,7 +1701,7 @@ mod tests {
         assert_eq!(app.start_refreshes().len(), 1);
         app.handle_key(key('R'));
         assert!(app.start_refreshes().is_empty(), "still in flight");
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         assert!(app.in_flight.is_empty());
         app.handle_key(key('R'));
@@ -1659,7 +1740,8 @@ mod tests {
         app.handle_key(key('2'));
         let later = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>other</guid><title>Other</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(later.as_bytes())).unwrap();
+        app.apply_fetch(&feed, parse(later.as_bytes(), TEST_URL))
+            .unwrap();
         let far_future = Utc::now() + TimeDelta::days(3650);
 
         assert_eq!(app.cleanup(far_future).unwrap(), Some(0), "off by default");
@@ -1677,10 +1759,15 @@ mod tests {
         assert_eq!(app.cleanup(far_future).unwrap(), Some(2));
         let left: Vec<_> = app.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(left, vec!["Other"], "list reloaded; unread entry kept");
-        assert!(app.status.as_deref().unwrap().contains("cleaned up 2"));
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("cleaned up 2 old archived")
+        );
 
         // Refreshing a feed that still lists them doesn't bring them back.
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         assert_eq!(app.entries.len(), 1);
     }
@@ -1704,7 +1791,8 @@ mod tests {
         let evil = "<rss version=\"2.0\"><channel><title>t</title><item><guid>e</guid>\
             <title>Evil</title><pubDate>Mon, 02 Nov 2099 10:00:00 GMT</pubDate>\
             <link>file:///etc/passwd</link></item></channel></rss>";
-        app.apply_fetch(&feed, parse(evil.as_bytes())).unwrap();
+        app.apply_fetch(&feed, parse(evil.as_bytes(), TEST_URL))
+            .unwrap();
         assert_eq!(app.entries[0].title, "Evil");
         app.selected = 0;
         app.handle_key(key('o'));
@@ -1731,7 +1819,8 @@ mod tests {
         let newer = "<rss version=\"2.0\"><channel><title>t</title><item><guid>new</guid>\
             <title>Newest</title><pubDate>Mon, 02 Nov 2099 10:00:00 GMT</pubDate></item>\
             </channel></rss>";
-        app.apply_fetch(&feed, parse(newer.as_bytes())).unwrap();
+        app.apply_fetch(&feed, parse(newer.as_bytes(), TEST_URL))
+            .unwrap();
         assert_eq!(app.entries.len(), 3);
         assert_eq!(app.entries[app.selected].id, chosen);
     }
@@ -1741,7 +1830,7 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         app.db.delete_feed(feed.id).unwrap();
         app.status = None;
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         assert_eq!(app.status, None);
     }

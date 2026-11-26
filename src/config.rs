@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::format::StrftimeItems;
 use chrono::{DateTime, TimeDelta, Utc};
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -129,6 +130,13 @@ impl Config {
         if g.refresh_interval_mins > MAX_DAYS * 24 * 60 {
             bail!("general.refresh_interval_mins is too large");
         }
+        if g.timeout_secs == 0 {
+            bail!("general.timeout_secs must be at least 1");
+        }
+        // An invalid strftime specifier would make every date render panic.
+        StrftimeItems::new(&config.ui.date_format)
+            .parse()
+            .map_err(|e| anyhow!("ui.date_format {:?}: {e}", config.ui.date_format))?;
         Ok(config)
     }
 
@@ -190,6 +198,14 @@ mod tests {
         assert!(Config::parse("[general]\ndelete_read_after_days = 36500").is_ok());
         assert!(Config::parse("[general]\ndelete_read_after_days = 36501").is_err());
         assert!(Config::parse("[general]\nrefresh_interval_mins = 99999999999").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_date_format_and_timeout() {
+        assert!(Config::parse("[ui]\ndate_format = \"%d %b %Y\"").is_ok());
+        let err = Config::parse("[ui]\ndate_format = \"%Q\"").unwrap_err();
+        assert!(err.to_string().contains("ui.date_format"), "{err}");
+        assert!(Config::parse("[general]\ntimeout_secs = 0").is_err());
     }
 
     #[test]

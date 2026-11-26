@@ -118,7 +118,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         _ => 2,
     };
     let tabs = Tabs::new(vec![
-        format!("1 Dashboard ({})", s.unread),
+        format!("1 Dashboard ({})", s.inbox),
         format!("2 Feeds ({})", s.feeds),
         format!("3 Starred ({})", s.starred),
     ])
@@ -291,10 +291,16 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
                 app.key_hint(Action::Add)
             )
         } else {
-            format!(
-                "Inbox empty. Press {} to refresh.",
-                app.key_hint(Action::RefreshAll)
-            )
+            match app.view() {
+                View::Dashboard => format!(
+                    "Inbox empty. Press {} to refresh.",
+                    app.key_hint(Action::RefreshAll)
+                ),
+                _ => format!(
+                    "No entries yet. Press {} to refresh.",
+                    app.key_hint(Action::Refresh)
+                ),
+            }
         };
         frame.render_widget(Paragraph::new(msg).dim().block(block), area);
         return;
@@ -531,7 +537,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
-    use crate::feed::{SAMPLE_RSS, parse};
+    use crate::feed::{SAMPLE_RSS, TEST_URL, parse};
     use crate::plugin::Registry;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -580,7 +586,7 @@ mod tests {
         assert!(screen(&mut app).contains("No feeds yet"));
 
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
             .unwrap();
         let s = screen(&mut app);
         assert!(s.contains("First post"), "{s}");
@@ -617,6 +623,21 @@ mod tests {
         assert!(s.contains("▸ Tech"), "{s}");
         assert_eq!(app.rows.len(), 1, "collapsed feeds hidden: {s}");
         app.db.set_collapsed("Tech", false).unwrap();
+
+        let empty = app.db.add_feed("https://empty.example/rss", "AAA").unwrap();
+        app.reload().unwrap();
+        app.selected = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == empty.id))
+            .unwrap();
+        app.perform(crate::app::Action::Open).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("No entries yet"), "{s}");
+        assert!(!s.contains("Inbox empty"), "{s}");
+        app.perform(crate::app::Action::Back).unwrap();
+        app.db.delete_feed(empty.id).unwrap();
+        app.reload().unwrap();
 
         app.perform(crate::app::Action::Filter).unwrap();
         app.filter = "nomatch".into();

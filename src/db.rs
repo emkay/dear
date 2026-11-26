@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats};
 
@@ -72,6 +74,22 @@ UPDATE entries SET archived = 1 WHERE read = 1;
 CREATE INDEX entries_inbox ON entries(archived, published);
 "#,
 ];
+
+/// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
+/// reports "busy" right away instead of waiting, so retry for a few seconds
+/// while another dear process is opening the same database.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
 
 pub struct Db {
     conn: Connection,
@@ -157,21 +175,30 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal(&conn).context("enabling WAL")?;
         let mut db = Self { conn };
-        db.migrate()?;
+        db.migrate().context("migrating the database")?;
         Ok(db)
     }
 
+    /// Start a write transaction that takes the write lock up front, so two
+    /// dear processes on one database queue up instead of failing mid-way.
+    fn write_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
     fn migrate(&mut self) -> Result<()> {
-        let version: i64 = self
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // Read the version under the write lock: another process may be
+        // migrating the same file right now.
+        let tx = self.write_tx()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let version = usize::try_from(version).unwrap_or(usize::MAX);
         if version > MIGRATIONS.len() {
             bail!("database schema version {version} is newer than this build supports");
         }
-        let tx = self.conn.transaction()?;
         for sql in &MIGRATIONS[version..] {
             tx.execute_batch(sql)?;
         }
@@ -271,7 +298,7 @@ impl Db {
     /// stays collapsed under its new name.
     pub fn rename_folder(&self, old: &str, new: Option<&str>) -> Result<usize> {
         let new = folder_name(new);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let n = tx.execute(
             "UPDATE feeds SET folder = ?2 WHERE folder = ?1",
             params![old, new],
@@ -323,7 +350,7 @@ impl Db {
     /// many were new. Existing entries, including their read state, are left
     /// untouched, and entries removed by cleanup are not re-added.
     pub fn insert_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let mut inserted = 0;
         {
             let mut stmt = tx.prepare(
@@ -360,7 +387,7 @@ impl Db {
         const OLD_READ: &str =
             "archived = 1 AND starred = 0 AND COALESCE(published, fetched_at) < ?1";
         let cutoff = ts(&cutoff);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             &format!(
                 "INSERT OR IGNORE INTO deleted_entries (feed_id, guid) \
@@ -464,7 +491,7 @@ impl Db {
 
     /// Archive (which also marks read) or un-archive entries.
     pub fn set_archived(&self, entry_ids: &[i64], archived: bool) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         for &id in entry_ids {
             if archived {
                 self.set_read(id, true)?;
@@ -522,20 +549,23 @@ impl Db {
     }
 
     pub fn stats(&self) -> Result<Stats> {
-        let (feeds, entries, unread, starred): (i64, i64, i64, i64) = self.conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM feeds), COUNT(*), \
-                    COALESCE(SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END), 0), \
-                    COALESCE(SUM(starred), 0) \
-             FROM entries",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        let (feeds, entries, unread, starred, inbox): (i64, i64, i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM feeds), COUNT(*), \
+                        COALESCE(SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(starred), 0), \
+                        COALESCE(SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END), 0) \
+                 FROM entries",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
         Ok(Stats {
             feeds,
             entries,
             unread,
             read: entries - unread,
             starred,
+            inbox,
             lifetime_read: self.counter(LIFETIME_READ)?,
         })
     }
@@ -879,6 +909,23 @@ mod tests {
         let e = db.entry(ids[0]).unwrap().unwrap();
         assert!(e.read && !e.archived, "un-archiving keeps it read");
         assert_eq!(db.inbox_entries().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn concurrent_first_open_migrates_once() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dear.db");
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let path = path.clone();
+                    std::thread::spawn(move || Db::open(&path).map(|_| ()))
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        }
     }
 
     #[test]

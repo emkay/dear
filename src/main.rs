@@ -48,9 +48,9 @@ enum Command {
     Remove { id: i64 },
     /// Fetch all feeds without starting the UI
     Refresh,
-    /// Delete old read entries (see `general.delete_read_after_days`)
+    /// Delete old archived entries (see `general.delete_read_after_days`)
     Cleanup {
-        /// Delete read entries older than this many days, overriding the config
+        /// Delete archived entries older than this many days, overriding the config
         #[arg(long)]
         days: Option<u64>,
     },
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
             }
             if let Some(cutoff) = config.general.delete_read_before(Utc::now()) {
                 println!(
-                    "cleaned up {} old read entries",
+                    "cleaned up {} old archived entries",
                     db.delete_old_read(cutoff)?
                 );
             }
@@ -182,7 +182,7 @@ fn main() -> Result<()> {
             };
             let cutoff = days_before(Utc::now(), days).context("--days is out of range")?;
             println!(
-                "cleaned up {} old read entries",
+                "cleaned up {} old archived entries",
                 db.delete_old_read(cutoff)?
             );
         }

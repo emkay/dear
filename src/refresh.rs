@@ -47,7 +47,7 @@ impl Refresher {
 }
 
 fn fetch(fetcher: &dyn Fetcher, url: &str) -> Result<ParsedFeed> {
-    feed::parse(&fetcher.fetch(url)?)
+    feed::parse(&fetcher.fetch(url)?, url)
 }
 
 /// Store the result of fetching `feed`: run plugins, insert new entries and

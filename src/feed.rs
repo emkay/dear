@@ -63,8 +63,17 @@ pub fn clean_line(s: &str) -> String {
     cleaned.trim().to_string()
 }
 
-pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
-    let feed = feed_rs::parser::parse(bytes).context("parsing feed")?;
+/// Parse a feed fetched from `url`. The URL resolves relative links and
+/// gives entries without a guid or link a stable id (otherwise feed-rs
+/// generates a random one, and the entry would look new on every refresh).
+pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
+    // feed-rs rejects the whole feed if the base isn't an absolute URL.
+    let base = url::Url::parse(url).ok().map(|_| url);
+    let feed = feed_rs::parser::Builder::new()
+        .base_uri(base)
+        .build()
+        .parse(bytes)
+        .context("parsing feed")?;
     let entries = feed
         .entries
         .into_iter()
@@ -76,11 +85,8 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
                 .or_else(|| e.summary.map(|s| s.content))
                 .unwrap_or_default();
             NewEntry {
-                guid: if e.id.is_empty() {
-                    link.clone().unwrap_or_default()
-                } else {
-                    e.id
-                },
+                // feed-rs always fills in an id (from the guid, or generated).
+                guid: e.id,
                 title: e
                     .title
                     .map(|t| clean_line(&t.content))
@@ -104,6 +110,9 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
         entries,
     })
 }
+
+#[cfg(test)]
+pub(crate) const TEST_URL: &str = "https://example.com/rss";
 
 #[cfg(test)]
 pub(crate) const SAMPLE_RSS: &str = r#"<?xml version="1.0"?>
@@ -130,7 +139,7 @@ mod tests {
 
     #[test]
     fn parses_rss() {
-        let f = parse(SAMPLE_RSS.as_bytes()).unwrap();
+        let f = parse(SAMPLE_RSS.as_bytes(), TEST_URL).unwrap();
         assert_eq!(f.title.as_deref(), Some("Sample Feed"));
         assert_eq!(f.entries.len(), 2);
         let e = &f.entries[0];
@@ -150,7 +159,7 @@ mod tests {
           <entry><title>A</title><id>urn:a</id><updated>2026-01-01T00:00:00Z</updated>
             <content type="html">&lt;i&gt;x&lt;/i&gt;</content></entry>
         </feed>"#;
-        let f = parse(atom.as_bytes()).unwrap();
+        let f = parse(atom.as_bytes(), TEST_URL).unwrap();
         assert_eq!(f.entries[0].guid, "urn:a");
         assert_eq!(f.entries[0].content, "<i>x</i>");
     }
@@ -161,7 +170,7 @@ mod tests {
         let rss = "<rss version=\"2.0\"><channel><title>T&#x1b;[2J</title>\
             <item><title>x&#x1b;[31my</title><link>https://e/&#x7;1</link>\
             <author>a&#x9;b</author></item></channel></rss>";
-        let f = parse(rss.as_bytes()).unwrap();
+        let f = parse(rss.as_bytes(), TEST_URL).unwrap();
         assert_eq!(f.title.as_deref(), Some("T[2J"));
         let e = &f.entries[0];
         assert_eq!(e.title, "x[31my");
@@ -171,7 +180,26 @@ mod tests {
     }
 
     #[test]
+    fn stable_ids_and_relative_links() {
+        let rss = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><title>No guid or link</title></item>\
+            <item><title>Relative</title><link>/posts/1</link></item></channel></rss>";
+        let a = parse(rss.as_bytes(), TEST_URL).unwrap();
+        let b = parse(rss.as_bytes(), TEST_URL).unwrap();
+        assert_eq!(
+            a.entries[0].guid, b.entries[0].guid,
+            "same id on every fetch"
+        );
+        assert_eq!(
+            a.entries[1].link.as_deref(),
+            Some("https://example.com/posts/1")
+        );
+        // A stored URL that isn't absolute must not break parsing.
+        assert!(parse(rss.as_bytes(), "not a url").is_ok());
+    }
+
+    #[test]
     fn rejects_garbage() {
-        assert!(parse(b"not a feed").is_err());
+        assert!(parse(b"not a feed", TEST_URL).is_err());
     }
 }
