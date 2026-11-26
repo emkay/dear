@@ -1,9 +1,10 @@
 //! Terminal event loop.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use chrono::Utc;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
@@ -11,6 +12,9 @@ use crate::app::App;
 use crate::feed::Fetcher;
 use crate::refresh::Refresher;
 use crate::ui;
+
+/// How often to look for feeds due for auto-refresh.
+const DUE_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
     let refresher = Refresher::new(fetcher);
@@ -24,9 +28,16 @@ pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, refresher: &Refresher) -> Result<()> {
+    // `None` checks immediately on start so stale feeds refresh right away.
+    let mut last_due_check: Option<Instant> = None;
     while !app.should_quit {
-        for feed in app.refresh_queue.drain(..) {
-            app.refreshing += 1;
+        if last_due_check.is_none_or(|t| t.elapsed() >= DUE_CHECK_EVERY) {
+            last_due_check = Some(Instant::now());
+            if let Err(e) = app.queue_due(Utc::now()) {
+                app.status = Some(format!("error: {e:#}"));
+            }
+        }
+        for feed in app.start_refreshes() {
             refresher.spawn(feed);
         }
         while let Ok(done) = refresher.rx.try_recv() {

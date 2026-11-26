@@ -120,8 +120,8 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         "unread {} · read {} · total {}",
         s.unread, s.read, s.entries
     );
-    if app.refreshing > 0 {
-        counts = format!("⟳ {} · {counts}", app.refreshing);
+    if !app.in_flight.is_empty() {
+        counts = format!("⟳ {} · {counts}", app.in_flight.len());
     }
     frame.render_widget(Paragraph::new(counts).right_aligned().dim(), right);
 }

@@ -34,6 +34,9 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 TOML; see [`config.example.toml`](config.example.toml). `dear paths` prints where
 dear looks for it.
 
+While the TUI is open, feeds not fetched for `general.refresh_interval_mins`
+(default 30) are refreshed automatically; set it to `0` to turn this off.
+
 ## Plugins
 
 Plugins implement `dear::plugin::Plugin`. Every hook has a no-op default:

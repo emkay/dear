@@ -1,7 +1,10 @@
 //! Application state and key handling, independent of the terminal so it can
 //! be unit tested.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
@@ -130,8 +133,8 @@ pub struct App {
     pub should_quit: bool,
     /// Feeds the runner should fetch. Drained by the event loop.
     pub refresh_queue: Vec<Feed>,
-    /// Number of fetches in flight.
-    pub refreshing: usize,
+    /// Ids of feeds currently being fetched.
+    pub in_flight: HashSet<i64>,
     /// Link the runner should open in a browser.
     pub open_request: Option<String>,
     /// Rows visible in the list area (updated by the UI) for paging.
@@ -155,7 +158,7 @@ impl App {
             status: None,
             should_quit: false,
             refresh_queue: Vec::new(),
-            refreshing: 0,
+            in_flight: HashSet::new(),
             open_request: None,
             page_size: 10,
         };
@@ -469,10 +472,36 @@ impl App {
         Ok(())
     }
 
+    /// Queue feeds whose last fetch is older than the configured refresh
+    /// interval. Does nothing when auto-refresh is disabled.
+    pub fn queue_due(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let cutoff = i64::try_from(self.config.general.refresh_interval_mins)
+            .ok()
+            .filter(|&mins| mins > 0)
+            .and_then(TimeDelta::try_minutes)
+            .and_then(|interval| now.checked_sub_signed(interval));
+        if let Some(cutoff) = cutoff {
+            let due = self.db.feeds()?.into_iter();
+            self.refresh_queue
+                .extend(due.filter(|f| f.last_fetched.is_none_or(|t| t <= cutoff)));
+        }
+        Ok(())
+    }
+
+    /// Drain the refresh queue, returning the feeds to fetch now. Feeds that
+    /// are already being fetched (or queued twice) are skipped.
+    pub fn start_refreshes(&mut self) -> Vec<Feed> {
+        let queue = std::mem::take(&mut self.refresh_queue);
+        queue
+            .into_iter()
+            .filter(|f| self.in_flight.insert(f.id))
+            .collect()
+    }
+
     /// Store the result of fetching `feed`. Called by the event loop when a
     /// background fetch finishes.
     pub fn apply_fetch(&mut self, feed: &Feed, result: Result<ParsedFeed>) -> Result<()> {
-        self.refreshing = self.refreshing.saturating_sub(1);
+        self.in_flight.remove(&feed.id);
         let outcome = refresh::store(&mut self.db, &self.plugins, feed, result);
         // Use the stored title: it may be user-set or just learned from the feed.
         let title = self
@@ -512,7 +541,6 @@ mod tests {
     fn app_with_feed() -> (App, Feed) {
         let mut app = app();
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.refreshing = 1;
         app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
             .unwrap();
         (app, feed)
@@ -638,6 +666,45 @@ mod tests {
         let (mut app, _) = app_with_feed();
         app.handle_key(key('R'));
         assert_eq!(app.refresh_queue.len(), 1);
+    }
+
+    #[test]
+    fn in_flight_feeds_are_not_fetched_twice() {
+        let (mut app, feed) = app_with_feed();
+        app.handle_key(key('R'));
+        app.handle_key(key('R'));
+        assert_eq!(app.start_refreshes().len(), 1);
+        app.handle_key(key('R'));
+        assert!(app.start_refreshes().is_empty(), "still in flight");
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+            .unwrap();
+        assert!(app.in_flight.is_empty());
+        app.handle_key(key('R'));
+        assert_eq!(app.start_refreshes().len(), 1);
+    }
+
+    #[test]
+    fn queue_due_respects_interval() {
+        let (mut app, _) = app_with_feed();
+        let never = app.db.add_feed("https://never.example/rss", "").unwrap();
+        let now = Utc::now();
+
+        app.queue_due(now).unwrap();
+        let ids: Vec<_> = app.start_refreshes().iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![never.id], "only the never-fetched feed is due");
+        app.in_flight.clear();
+
+        app.queue_due(now + TimeDelta::minutes(31)).unwrap();
+        assert_eq!(
+            app.start_refreshes().len(),
+            2,
+            "both due after the interval"
+        );
+        app.in_flight.clear();
+
+        app.config.general.refresh_interval_mins = 0;
+        app.queue_due(now + TimeDelta::days(1)).unwrap();
+        assert!(app.refresh_queue.is_empty(), "0 disables auto-refresh");
     }
 
     #[test]

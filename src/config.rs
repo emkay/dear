@@ -24,6 +24,9 @@ pub struct Config {
 pub struct General {
     /// Refresh every feed when the TUI starts.
     pub refresh_on_start: bool,
+    /// While the TUI is open, refresh feeds not fetched for this many
+    /// minutes. `0` disables auto-refresh.
+    pub refresh_interval_mins: u64,
     /// HTTP timeout in seconds when fetching feeds.
     pub timeout_secs: u64,
 }
@@ -32,6 +35,7 @@ impl Default for General {
     fn default() -> Self {
         Self {
             refresh_on_start: false,
+            refresh_interval_mins: 30,
             timeout_secs: 20,
         }
     }
@@ -126,6 +130,7 @@ mod tests {
         assert_eq!(c.database, Some(PathBuf::from("/tmp/x.db")));
         assert!(c.general.refresh_on_start);
         assert_eq!(c.general.timeout_secs, 20);
+        assert_eq!(c.general.refresh_interval_mins, 30);
         assert_eq!(c.ui.reader_width, 80);
         assert_eq!(c.plugins.enabled, vec!["reading-time"]);
     }

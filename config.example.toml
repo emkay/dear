@@ -5,6 +5,8 @@
 
 [general]
 refresh_on_start = true
+# Refresh feeds older than this many minutes while the TUI is open; 0 = off.
+refresh_interval_mins = 30
 timeout_secs = 20
 
 [ui]
