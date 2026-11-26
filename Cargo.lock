@@ -419,6 +419,7 @@ dependencies = [
  "directories",
  "feed-rs",
  "html2text",
+ "quick-xml",
  "ratatui",
  "rusqlite",
  "serde",

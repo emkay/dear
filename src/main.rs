@@ -33,6 +33,10 @@ enum Command {
         #[arg(long, short, default_value = "")]
         title: String,
     },
+    /// Subscribe to every feed in an OPML file (does not fetch them)
+    Import { file: PathBuf },
+    /// Write subscriptions as OPML to a file, or stdout if omitted
+    Export { file: Option<PathBuf> },
     /// List feeds with unread/total counts
     List,
     /// Unsubscribe from a feed by id
@@ -83,6 +87,24 @@ fn main() -> Result<()> {
             println!("added feed {}", feed.id);
             let n = refresh_feed(&mut db, &fetcher, &plugins, &feed).context("fetching feed")?;
             println!("fetched {n} entries");
+        }
+        Some(Command::Import { file }) => {
+            let xml = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let summary = dear::opml::import(&db, &xml)?;
+            println!(
+                "imported {} feeds ({} already subscribed); run `dear refresh` to fetch them",
+                summary.added.len(),
+                summary.skipped
+            );
+        }
+        Some(Command::Export { file }) => {
+            let xml = dear::opml::write(&db.feeds()?);
+            match file {
+                Some(path) => std::fs::write(&path, xml)
+                    .with_context(|| format!("writing {}", path.display()))?,
+                None => print!("{xml}"),
+            }
         }
         Some(Command::List) => {
             for s in db.feed_summaries()? {

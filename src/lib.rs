@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod feed;
 pub mod model;
+pub mod opml;
 pub mod plugin;
 pub mod refresh;
 pub mod tui;

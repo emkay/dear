@@ -8,6 +8,8 @@ A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by S
 cargo run                                  # start the TUI
 cargo run -- add https://blog.rust-lang.org/feed.xml
 cargo run -- list | refresh | stats | plugins | paths | remove <id>
+cargo run -- import subscriptions.opml     # OPML from another reader
+cargo run -- export [file.opml]            # OPML to a file, or stdout
 ```
 
 ### Keys
@@ -61,6 +63,7 @@ cargo fmt
 - `config.rs` – TOML config
 - `db.rs` – SQLite schema (versioned migrations via `user_version`) and queries
 - `feed.rs` – HTTP fetch + `feed-rs` parsing (`Fetcher` trait for testing)
+- `opml.rs` – OPML import/export
 - `refresh.rs` – background fetching; DB writes stay on the main thread
 - `plugin.rs` – plugin trait, registry, built-in plugins
 - `app.rs` – state and key handling (terminal-independent, unit tested)
