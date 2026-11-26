@@ -13,7 +13,7 @@ use crate::model::{
     Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagSource, TagState,
     TagSummary, tag_name,
 };
-use crate::tagging::Subject;
+use crate::tagging::{Subject, plain_text};
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -133,6 +133,20 @@ CREATE TABLE term_df (
     r#"
 CREATE INDEX entries_counts ON entries(feed_id, read, starred, archived);
 "#,
+    // 13: full-text search over titles and content as plain text. The
+    // table only stores the index (rows are inserted from Rust, since the
+    // HTML has to be turned into text first); deletes follow the entries,
+    // including cascades. Existing entries are indexed by `index_for_search`.
+    r#"
+CREATE VIRTUAL TABLE entries_fts USING fts5(
+    title, body,
+    content = '', contentless_delete = 1,
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
+    DELETE FROM entries_fts WHERE rowid = old.id;
+END;
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -178,6 +192,40 @@ fn bump_tag_model(conn: &Connection) -> rusqlite::Result<()> {
         [TAG_MODEL_VERSION],
     )?;
     Ok(())
+}
+
+/// Turn what the user typed into an FTS5 query: every word must match;
+/// `"quoted words"` match as a phrase and `word*` as a prefix. Words are
+/// stemmed (Porter), prefixes too, so a prefix ending in "y" can miss
+/// (`asy*` becomes `asi*`). Everything is
+/// quoted, so FTS operators and punctuation can't cause syntax errors.
+/// `None` if there is nothing to search for.
+pub fn fts_query(input: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        rest = &rest[start..];
+        let (raw, phrase, next) = match rest.strip_prefix('"') {
+            Some(inner) => {
+                let end = inner.find('"').unwrap_or(inner.len());
+                (&inner[..end], true, inner.get(end + 1..).unwrap_or(""))
+            }
+            None => {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                (&rest[..end], false, &rest[end..])
+            }
+        };
+        rest = next;
+        let (word, prefix) = match raw.strip_suffix('*') {
+            Some(w) if !phrase => (w, true),
+            _ => (raw, false),
+        };
+        if word.chars().any(char::is_alphanumeric) {
+            let quoted = format!("\"{}\"", word.replace('"', "\"\""));
+            terms.push(if prefix { format!("{quoted}*") } else { quoted });
+        }
+    }
+    (!terms.is_empty()).then(|| terms.join(" "))
 }
 
 /// Remove tags nothing uses any more. Tags with only rejected suggestions
@@ -280,6 +328,9 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
 
 const LIFETIME_READ: &str = "lifetime_read";
 const KEYWORD_DOCS: &str = "keyword_docs";
+/// Set once existing entries have been added to the search index.
+const SEARCH_INDEXED: &str = "search_indexed";
+const SEARCH_INSERT: &str = "INSERT INTO entries_fts (rowid, title, body) VALUES (?1, ?2, ?3)";
 /// Bumped whenever the user changes tags, so learned profiles are rebuilt.
 const TAG_MODEL_VERSION: &str = "tag_model_version";
 
@@ -302,7 +353,39 @@ impl Db {
         enable_wal(&conn).context("enabling WAL")?;
         let mut db = Self { conn };
         db.migrate().context("migrating the database")?;
+        db.index_for_search().context("building the search index")?;
         Ok(db)
+    }
+
+    /// Index entries stored before full-text search existed (once; under
+    /// the write lock, so two dear processes don't both do it).
+    fn index_for_search(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        let done: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM counters WHERE name = ?1",
+                [SEARCH_INDEXED],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_none() {
+            {
+                let mut stmt = tx.prepare("SELECT id, title, content FROM entries")?;
+                let mut insert = tx.prepare(SEARCH_INSERT)?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let (id, title, content): (i64, String, String) =
+                        (r.get(0)?, r.get(1)?, r.get(2)?);
+                    insert.execute(params![id, title, plain_text(&content)])?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO counters (name, value) VALUES (?1, 1)",
+                [SEARCH_INDEXED],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Start a write transaction that takes the write lock up front, so two
@@ -783,6 +866,7 @@ impl Db {
                    (SELECT 1 FROM deleted_entries WHERE feed_id = ?1 AND guid = ?2) \
                  ON CONFLICT (feed_id, guid) DO NOTHING",
             )?;
+            let mut index = tx.prepare(SEARCH_INSERT)?;
             let now = ts(&Utc::now());
             for (i, e) in entries.iter().enumerate() {
                 let n = stmt.execute(params![
@@ -796,6 +880,8 @@ impl Db {
                     now,
                 ])?;
                 if n > 0 {
+                    let id = tx.last_insert_rowid();
+                    index.execute(params![id, e.title, plain_text(&e.content)])?;
                     inserted.push(i);
                 }
             }
@@ -1059,15 +1145,16 @@ impl Db {
 
     /// Entries from any feed whose title or content contains `query`
     /// (ASCII case-insensitive), newest first, at most 500.
+    /// Full-text search over titles and content (see [`fts_query`] for the
+    /// syntax), best matches first (title matches weigh more), at most 500.
     pub fn search_entries(&self, query: &str) -> Result<Vec<Entry>> {
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
         self.query_entries(
-            "WHERE e.title LIKE ?1 ESCAPE '\\' OR e.content LIKE ?1 ESCAPE '\\' \
-             ORDER BY e.published DESC, e.id DESC LIMIT 500",
-            [format!("%{escaped}%")],
+            "JOIN entries_fts ON entries_fts.rowid = e.id WHERE entries_fts MATCH ?1 \
+             ORDER BY bm25(entries_fts, 5.0, 1.0), e.published DESC, e.id DESC LIMIT 500",
+            [query],
             None,
         )
     }
@@ -1251,29 +1338,106 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_title_and_content() {
+    fn full_text_search() {
         let mut db = Db::open_in_memory().unwrap();
         let f = db.add_feed("u", "t").unwrap();
-        let mut a = entry("a");
-        a.title = "Rust 2026".into();
-        let mut b = entry("b");
-        b.content = "<p>about 100% of cases_x</p>".into();
-        db.insert_entries(f.id, &[a, b, entry("c")]).unwrap();
-        let titles = |q: &str| -> Vec<String> {
+        let new = |guid: &str, title: &str, content: &str| NewEntry {
+            title: title.into(),
+            content: content.into(),
+            ..entry(guid)
+        };
+        db.insert_entries(
+            f.id,
+            &[
+                new("a", "Rust 2026", "<p>An update.</p>"),
+                new(
+                    "b",
+                    "Notes",
+                    r#"<p>About <a href="/x">running</a> Rust async code, 100% of cases.</p>"#,
+                ),
+                new("c", "Café culture", "<p>espresso and more</p>"),
+            ],
+        )
+        .unwrap();
+        let found = |q: &str| -> Vec<String> {
             db.search_entries(q)
                 .unwrap()
                 .into_iter()
                 .map(|e| e.guid)
                 .collect()
         };
-        assert_eq!(titles("rust"), vec!["a"], "case-insensitive title");
-        assert_eq!(titles("100%"), vec!["b"], "content, % is literal");
-        assert_eq!(titles("s_x"), vec!["b"], "_ is literal");
-        assert!(titles("0_%").is_empty());
-        // read entries are included
-        let a_id = db.search_entries("rust").unwrap()[0].id;
-        db.set_read(a_id, true).unwrap();
-        assert_eq!(titles("rust"), vec!["a"]);
+        assert_eq!(found("rust"), vec!["a", "b"], "title matches rank first");
+        assert_eq!(found("RUST async"), vec!["b"], "all words must match");
+        assert_eq!(found("run"), vec!["b"], "stemming: running");
+        assert_eq!(found("asyn*"), vec!["b"], "prefix");
+        assert_eq!(found("\"async code\""), vec!["b"], "phrase");
+        assert!(found("\"code async\"").is_empty());
+        assert_eq!(found("cafe"), vec!["c"], "accents folded");
+        assert!(found("href").is_empty(), "markup isn't searched");
+        assert_eq!(found("100%"), vec!["b"]);
+        // FTS syntax in the query is just text, not an error.
+        for odd in [
+            "AND", "NOT rust", "a OR b", "(", "\"", "col:rust", "-", "*", "  ",
+        ] {
+            db.search_entries(odd).unwrap();
+        }
+        assert!(found("%").is_empty());
+
+        // Deleted entries (cleanup, or a deleted feed) leave the index.
+        db.delete_feed(f.id).unwrap();
+        assert!(found("rust").is_empty());
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn query_syntax() {
+        assert_eq!(
+            fts_query("rust  async").as_deref(),
+            Some("\"rust\" \"async\"")
+        );
+        assert_eq!(
+            fts_query("tok* \"a b\"").as_deref(),
+            Some("\"tok\"* \"a b\"")
+        );
+        assert_eq!(fts_query("say\"hi").as_deref(), Some("\"say\"\"hi\""));
+        assert_eq!(
+            fts_query("\"unclosed phrase").as_deref(),
+            Some("\"unclosed phrase\"")
+        );
+        assert_eq!(fts_query(" - * % "), None);
+    }
+
+    #[test]
+    fn existing_entries_are_indexed_on_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..12] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 12).unwrap();
+        conn.execute(
+            "INSERT INTO feeds (id, url, title, created_at) VALUES (1, 'u', 't', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (feed_id, guid, title, content, fetched_at) \
+             VALUES (1, 'g', 'Old post', '<p>about <b>zebras</b></p>', '')",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.search_entries("zebra").unwrap().len(), 1);
+        // Only once: reopening doesn't index twice.
+        db.index_for_search().unwrap();
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

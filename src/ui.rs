@@ -151,7 +151,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
     let text = match (&app.mode, &app.status) {
         (Mode::Filter, _) => prompt("/", &app.filter),
-        (Mode::Search(q), _) => prompt("search: ", q),
+        (Mode::Search(q), _) => prompt("search (words, \"phrase\", prefix*): ", q),
         (Mode::AddEntryTag { name, .. }, _) => prompt("add tag: ", name),
         (Mode::RenameTag { name, .. }, _) => prompt("rename tag (empty removes): ", name),
         (_, Some(s)) => Line::from(s.clone()).yellow(),

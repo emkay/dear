@@ -36,7 +36,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `x` / `X`               | archive entry / all in list   |
 | `o`                     | open link in browser          |
 | `/`                     | filter the current list       |
-| `s`                     | search all entries            |
+| `s`                     | search all entries (full text) |
 | `?`                     | help                          |
 | `q`                     | back, or quit at top level    |
 
@@ -64,6 +64,14 @@ one key to two actions is an error. Key syntax: single characters (`G`, `/`),
 names (`Enter`, `Esc`, `Tab`, `Space`, `Up`, `PageDown`, `F1`, ...) and
 `Ctrl-` / `Alt-` prefixes. Ctrl-C always quits, and keys inside prompts and
 forms are fixed. The footer and `?` help show the configured keys.
+
+## Search
+
+`s` searches every stored entry's title and text (not its HTML markup) with
+SQLite's FTS5: every word must match, `"quoted words"` match as a phrase and
+`word*` as a prefix. Words are stemmed, so `running` finds `run`, and accents
+and case are ignored. Results are ranked by relevance, title matches first.
+`/` still filters whatever list you're looking at.
 
 ## Fetching
 
