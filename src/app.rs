@@ -9,11 +9,12 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::feed::is_web_url;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
 use crate::model::{Entry, Feed, FeedSummary, Stats, TagSource, TagState, TagSummary, parse_tags};
 use crate::plugin::Registry;
-use crate::refresh::{self, FetchResult};
+use crate::refresh::{self, FetchResult, PageJob};
 use crate::tagging::Tagger;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,17 +202,6 @@ fn edit_line(s: &mut String, key: KeyEvent) {
     }
 }
 
-/// Whether `link` is an http(s) URL, the only kind safe to pass to the
-/// system's URL opener.
-fn is_web_url(link: &str) -> bool {
-    let lower = link.to_ascii_lowercase();
-    ["http://", "https://"].iter().any(|scheme| {
-        lower
-            .strip_prefix(scheme)
-            .is_some_and(|rest| !rest.is_empty())
-    })
-}
-
 fn has_tag(feed: &Feed, tag: &str) -> bool {
     feed.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
 }
@@ -256,6 +246,9 @@ pub struct App {
     pub should_quit: bool,
     /// Feeds the runner should fetch. Drained by the event loop.
     pub refresh_queue: Vec<Feed>,
+    /// Article pages to fetch for plugins that want them. Drained by the
+    /// event loop.
+    pub page_queue: Vec<PageJob>,
     /// Feeds the user asked to refresh (rather than auto-refresh). Their
     /// results always show in the status line, even "no changes".
     requested: HashSet<i64>,
@@ -292,6 +285,7 @@ impl App {
             should_quit: false,
             refresh_queue: Vec::new(),
             requested: HashSet::new(),
+            page_queue: Vec::new(),
             in_flight: HashSet::new(),
             open_request: None,
             page_size: 10,
@@ -1149,6 +1143,16 @@ impl App {
         Ok(Some(n))
     }
 
+    /// Store a fetched article page (see `refresh::store_page`), quietly.
+    pub fn apply_page(&mut self, job: &PageJob, result: Result<String>) -> Result<()> {
+        if refresh::store_page(&self.db, &self.plugins, job, result)? > 0
+            && !matches!(self.view(), View::Reader { .. })
+        {
+            self.reload()?;
+        }
+        Ok(())
+    }
+
     /// Drain the refresh queue, returning the feeds to fetch now. Feeds that
     /// are already being fetched (or queued twice) are skipped.
     pub fn start_refreshes(&mut self) -> Vec<Feed> {
@@ -1172,6 +1176,9 @@ impl App {
             Utc::now(),
         )?;
         let requested = self.requested.remove(&feed.id);
+        if let Some(report) = &report {
+            self.page_queue.extend(report.pages.iter().cloned());
+        }
         // Auto-refreshes only speak up when something happened.
         if let Some(report) = report.filter(|r| requested || r.is_news()) {
             // Use the stored title: it may be user-set or just learned.

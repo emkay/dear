@@ -81,6 +81,8 @@ pub enum TagSource {
     Keyword,
     /// Similar to entries you gave this tag (`[tags] learned`).
     Learned,
+    /// The article page's own metadata (the `page-metadata` plugin).
+    Page,
     /// A plugin.
     Plugin,
     /// Added by the user.
@@ -94,6 +96,7 @@ impl TagSource {
             TagSource::Rule => "rule",
             TagSource::Keyword => "keyword",
             TagSource::Learned => "learned",
+            TagSource::Page => "page",
             TagSource::Plugin => "plugin",
             TagSource::User => "user",
         }
@@ -105,6 +108,7 @@ impl TagSource {
             "rule" => TagSource::Rule,
             "keyword" => TagSource::Keyword,
             "learned" => TagSource::Learned,
+            "page" => TagSource::Page,
             "plugin" => TagSource::Plugin,
             _ => TagSource::User,
         }

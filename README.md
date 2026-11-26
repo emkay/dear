@@ -145,6 +145,18 @@ its first tag and lists all its tags in `category`.
 
 ## Plugins
 
+Built in, enabled by name under `[plugins] enabled` (`dear plugins` lists
+them):
+
+- `strip-tracking`: remove `utm_*` and other tracking parameters from links.
+- `reading-time`: show an estimated reading time at the top of each entry.
+- `page-metadata`: suggest tags from each new entry's article page: its
+  OpenGraph `article:tag` / `article:section`, JSON-LD `keywords` /
+  `articleSection`, and `<meta name="keywords">` (keyword lists over 15 are
+  treated as SEO stuffing and ignored). Off by default, since it fetches one
+  page per new entry; pages go through the same pool as feeds, feeds first,
+  one request per host.
+
 Plugins implement `dear::plugin::Plugin`. Every hook has a no-op default:
 
 ```rust
@@ -153,6 +165,10 @@ pub trait Plugin: Send + Sync {
     fn description(&self) -> &'static str { "" }
     fn on_entries_fetched(&self, feed: &Feed, entries: &mut Vec<NewEntry>) {}
     fn on_render_entry(&self, entry: &Entry, body: &mut String) {}
+    fn suggest_tags(&self, feed: &Feed, entry: &NewEntry, out: &mut Vec<Suggestion>) {}
+    /// Ask dear to fetch each new entry's page and pass it to `on_page`.
+    fn wants_pages(&self) -> bool { false }
+    fn on_page(&self, entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {}
 }
 ```
 
@@ -178,6 +194,7 @@ cargo fmt
 - `tagging.rs` – tag suggestions from feed categories and `[[tags.rules]]`
 - `keywords.rs` – keyword suggestions (stop words, TF-IDF) and vectors
 - `learn.rs` – learned tag suggestions (per-tag profiles, cosine similarity)
+- `page.rs` – tags from article pages' metadata (for the `page-metadata` plugin)
 - `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
 - `ui.rs` – rendering; `tui.rs` – event loop

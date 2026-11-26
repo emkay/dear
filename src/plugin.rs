@@ -11,7 +11,7 @@
 //! enabled = ["strip-tracking", "reading-time"]
 //! ```
 
-use crate::model::{Entry, Feed, NewEntry, Suggestion};
+use crate::model::{Entry, Feed, NewEntry, Suggestion, TagSource};
 
 pub trait Plugin: Send + Sync {
     /// Unique name used in the config file.
@@ -32,6 +32,17 @@ pub trait Plugin: Send + Sync {
     /// Propose tags for a fetched entry. They are stored as suggestions for
     /// the user to accept or reject (unless `accept` is set).
     fn suggest_tags(&self, _feed: &Feed, _entry: &NewEntry, _out: &mut Vec<Suggestion>) {}
+
+    /// Whether this plugin wants the article page of each new entry. dear
+    /// then fetches it once (through the same polite, per-host-limited pool
+    /// as feeds) and passes it to `on_page`. Costs a request per entry, so
+    /// plugins that want pages should be opt-in.
+    fn wants_pages(&self) -> bool {
+        false
+    }
+
+    /// Called with the HTML of a new entry's page (see `wants_pages`).
+    fn on_page(&self, _entry: &Entry, _html: &str, _out: &mut Vec<Suggestion>) {}
 }
 
 /// Ordered collection of enabled plugins.
@@ -42,7 +53,11 @@ pub struct Registry {
 
 /// Every plugin that ships with dear.
 pub fn builtin() -> Vec<Box<dyn Plugin>> {
-    vec![Box::new(StripTracking), Box::new(ReadingTime)]
+    vec![
+        Box::new(StripTracking),
+        Box::new(ReadingTime),
+        Box::new(PageMetadata),
+    ]
 }
 
 impl Registry {
@@ -85,10 +100,44 @@ impl Registry {
         }
     }
 
+    pub fn wants_pages(&self) -> bool {
+        self.plugins.iter().any(|p| p.wants_pages())
+    }
+
+    pub fn on_page(&self, entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {
+        for p in self.plugins.iter().filter(|p| p.wants_pages()) {
+            p.on_page(entry, html, out);
+        }
+    }
+
     pub fn render_entry(&self, entry: &Entry, body: &mut String) {
         for p in &self.plugins {
             p.on_render_entry(entry, body);
         }
+    }
+}
+
+/// Suggests tags from each new entry's article page: its OpenGraph
+/// `article:tag` / `article:section`, JSON-LD `keywords`, and
+/// `<meta name="keywords">`. Fetches one page per new entry.
+pub struct PageMetadata;
+
+impl Plugin for PageMetadata {
+    fn name(&self) -> &'static str {
+        "page-metadata"
+    }
+    fn description(&self) -> &'static str {
+        "Suggest tags from article pages' own metadata (fetches each new entry's page)"
+    }
+    fn wants_pages(&self) -> bool {
+        true
+    }
+    fn on_page(&self, _entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {
+        out.extend(crate::page::tags(html).into_iter().map(|tag| Suggestion {
+            tag,
+            source: TagSource::Page,
+            accept: false,
+        }));
     }
 }
 

@@ -24,6 +24,10 @@ reader_width = 100
 [plugins]
 # Run in order. See `dear plugins` for the list.
 enabled = ["strip-tracking", "reading-time"]
+# "page-metadata" suggests tags from each new entry's article page (its
+# OpenGraph article:tag, JSON-LD keywords, meta keywords). Off by default: it
+# fetches one extra page per new entry (politely, one request per host).
+# enabled = ["strip-tracking", "reading-time", "page-metadata"]
 
 [tags]
 # Suggest each entry's own <category> values as tags (you accept or reject them

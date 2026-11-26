@@ -13,7 +13,7 @@ use dear::feed::clean_line;
 use dear::feed::{Fetcher, HttpFetcher};
 use dear::model::parse_tags;
 use dear::plugin::{self, Registry};
-use dear::refresh::{Outcome, Refresher, refresh_feed, store};
+use dear::refresh::{Done, Outcome, Refresher, refresh_feed, store, store_page};
 use dear::tagging::Tagger;
 
 #[derive(Parser)]
@@ -66,6 +66,45 @@ enum Command {
     Keys,
     /// Print config and database paths
     Paths,
+}
+
+/// Store results as `outstanding` jobs finish on `refresher`, printing a
+/// line per feed. Pages of new entries (for plugins that want them) are
+/// queued and waited for too. Returns how many tags pages suggested.
+fn run(
+    db: &mut Db,
+    plugins: &Registry,
+    tagger: &Tagger,
+    refresher: &Refresher,
+    mut outstanding: usize,
+) -> Result<usize> {
+    let mut page_tags = 0;
+    while outstanding > 0 {
+        let Some(done) = refresher.recv() else { break };
+        outstanding -= 1;
+        match done {
+            Done::Feed { feed, result } => {
+                let Some(report) = store(db, plugins, tagger, &feed, result, Utc::now())? else {
+                    continue;
+                };
+                for page in &report.pages {
+                    refresher.spawn_page(page.clone());
+                    outstanding += 1;
+                }
+                let line = format!(
+                    "{}: {}",
+                    clean_line(&feed.title),
+                    clean_line(&report.describe())
+                );
+                match report.outcome {
+                    Outcome::Failed { .. } => eprintln!("{line}"),
+                    _ => println!("{line}"),
+                }
+            }
+            Done::Page { job, result } => page_tags += store_page(db, plugins, &job, result)?,
+        }
+    }
+    Ok(page_tags)
 }
 
 fn main() -> Result<()> {
@@ -123,6 +162,16 @@ fn main() -> Result<()> {
                 Outcome::Gone => bail!("fetching feed: gone (HTTP 410)"),
                 _ => println!("fetched: {}", clean_line(&report.describe())),
             }
+            if !report.pages.is_empty() {
+                let g = &config.general;
+                let refresher =
+                    Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+                for page in &report.pages {
+                    refresher.spawn_page(page.clone());
+                }
+                let n = run(&mut db, &plugins, &tagger, &refresher, report.pages.len())?;
+                println!("suggested {n} new tags from article pages");
+            }
         }
         Some(Command::Import { file }) => {
             let xml = std::fs::read_to_string(&file)
@@ -176,28 +225,9 @@ fn main() -> Result<()> {
             for feed in &live {
                 refresher.spawn(feed.clone());
             }
-            for _ in 0..live.len() {
-                let Some(done) = refresher.recv() else { break };
-                let Some(report) = store(
-                    &mut db,
-                    &plugins,
-                    &tagger,
-                    &done.feed,
-                    done.result,
-                    Utc::now(),
-                )?
-                else {
-                    continue;
-                };
-                let line = format!(
-                    "{}: {}",
-                    clean_line(&done.feed.title),
-                    clean_line(&report.describe())
-                );
-                match report.outcome {
-                    Outcome::Failed { .. } => eprintln!("{line}"),
-                    _ => println!("{line}"),
-                }
+            let page_tags = run(&mut db, &plugins, &tagger, &refresher, live.len())?;
+            if plugins.wants_pages() {
+                println!("suggested {page_tags} new tags from article pages");
             }
             if !gone.is_empty() {
                 println!(

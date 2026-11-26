@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::app::App;
 use crate::feed::Fetcher;
-use crate::refresh::Refresher;
+use crate::refresh::{Done, Refresher};
 use crate::ui;
 
 /// How often to look for feeds due for auto-refresh.
@@ -53,8 +53,15 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, refresher: &Refresh
         for feed in app.start_refreshes() {
             refresher.spawn(feed);
         }
+        for page in app.page_queue.drain(..) {
+            refresher.spawn_page(page);
+        }
         while let Some(done) = refresher.try_recv() {
-            if let Err(e) = app.apply_fetch(&done.feed, done.result) {
+            let stored = match done {
+                Done::Feed { feed, result } => app.apply_fetch(&feed, result),
+                Done::Page { job, result } => app.apply_page(&job, result),
+            };
+            if let Err(e) = stored {
                 app.status = Some(format!("error: {e:#}"));
             }
         }

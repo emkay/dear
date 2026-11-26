@@ -549,6 +549,31 @@ impl Db {
         Ok(added)
     }
 
+    /// Id of the entry with `guid` in feed `feed_id`, if stored.
+    pub fn entry_id(&self, feed_id: i64, guid: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, guid],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Store suggestions for one entry (see `suggest_tags`).
+    pub fn suggest_entry_tags(
+        &self,
+        entry_id: i64,
+        feed_id: i64,
+        suggestions: &[Suggestion],
+    ) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let n = add_suggestions(&tx, entry_id, feed_id, suggestions)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// All tags on an entry, including rejected ones, sorted by name.
     pub fn entry_tags(&self, entry_id: i64) -> Result<Vec<EntryTag>> {
         let mut stmt = self.conn.prepare(

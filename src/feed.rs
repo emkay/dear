@@ -19,6 +19,8 @@ pub struct Request<'a> {
     pub url: &'a str,
     pub etag: Option<&'a str>,
     pub last_modified: Option<&'a str>,
+    /// `Accept` header instead of the feed types (e.g. for article pages).
+    pub accept: Option<&'a str>,
 }
 
 /// The outcome of a fetch that reached the server. `B` is the body: raw bytes
@@ -160,6 +162,9 @@ impl Fetcher for HttpFetcher {
                 bail!("refusing to fetch {url}: only http(s) is supported");
             }
             let mut req = self.agent.get(url.as_str());
+            if let Some(accept) = request.accept {
+                req = req.header("Accept", accept);
+            }
             // Validators belong to the stored URL, so only send them there.
             if hop == 0 {
                 if let Some(etag) = request.etag {
@@ -213,6 +218,17 @@ impl Fetcher for HttpFetcher {
         }
         bail!("too many redirects fetching {}", request.url)
     }
+}
+
+/// Whether `link` is an http(s) URL: the only kind dear fetches or hands to
+/// the system's URL opener.
+pub fn is_web_url(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    ["http://", "https://"].iter().any(|scheme| {
+        lower
+            .strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty())
+    })
 }
 
 /// Make untrusted single-line text safe to store and print: control
@@ -461,7 +477,7 @@ mod tests {
             fetcher.fetch(&Request {
                 url: &url,
                 etag,
-                last_modified: None,
+                ..Request::default()
             })
         };
 
@@ -488,6 +504,18 @@ mod tests {
             get("/feed", Some("\"v1\"")).unwrap().status,
             Status::NotModified
         );
+
+        let page_url = format!("{base}/feed");
+        fetcher
+            .fetch(&Request {
+                url: &page_url,
+                accept: Some("text/html"),
+                ..Request::default()
+            })
+            .unwrap();
+        let last = seen.lock().unwrap().last().unwrap().to_ascii_lowercase();
+        assert!(last.contains("accept: text/html"), "{last}");
+        assert!(!last.contains("application/rss+xml"), "{last}");
 
         let moved = get("/moved", None).unwrap();
         assert_eq!(moved.url, format!("{base}/feed"));

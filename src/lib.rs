@@ -9,6 +9,7 @@ pub mod keywords;
 pub mod learn;
 pub mod model;
 pub mod opml;
+pub mod page;
 pub mod plugin;
 pub mod refresh;
 pub mod tagging;
