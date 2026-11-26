@@ -9,12 +9,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::db::Db;
-use crate::feed::ParsedFeed;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
 use crate::model::{Entry, Feed, FeedSummary, Stats};
 use crate::plugin::Registry;
-use crate::refresh;
+use crate::refresh::{self, FetchResult};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
@@ -205,6 +204,9 @@ pub struct App {
     pub should_quit: bool,
     /// Feeds the runner should fetch. Drained by the event loop.
     pub refresh_queue: Vec<Feed>,
+    /// Feeds the user asked to refresh (rather than auto-refresh). Their
+    /// results always show in the status line, even "no changes".
+    requested: HashSet<i64>,
     /// Ids of feeds currently being fetched.
     pub in_flight: HashSet<i64>,
     /// Link the runner should open in a browser.
@@ -235,6 +237,7 @@ impl App {
             status: None,
             should_quit: false,
             refresh_queue: Vec::new(),
+            requested: HashSet::new(),
             in_flight: HashSet::new(),
             open_request: None,
             page_size: 10,
@@ -595,7 +598,7 @@ impl App {
                 let feed = self.db.add_feed(&form.url, &form.title)?;
                 self.db.set_folder(feed.id, Some(&form.folder))?;
                 self.status = Some(format!("added {}", feed.title));
-                self.refresh_queue.push(feed);
+                self.refresh_now([feed]);
             }
         }
         self.reload()
@@ -699,16 +702,20 @@ impl App {
             }
             Action::Refresh => {
                 if let Some(name) = self.current_folder() {
-                    let in_folder = self.db.feeds()?.into_iter();
-                    self.refresh_queue
-                        .extend(in_folder.filter(|f| f.folder.as_deref() == Some(&name)));
+                    let in_folder = self.live_feeds()?.into_iter();
+                    self.refresh_now(in_folder.filter(|f| f.folder.as_deref() == Some(&name)));
                 } else if let Some(feed) = self.current_feed() {
-                    self.refresh_queue.push(feed);
+                    // A single feed is retried even if it's gone.
+                    self.refresh_now([feed]);
                 } else {
-                    self.refresh_queue.extend(self.db.feeds()?);
+                    let all = self.live_feeds()?;
+                    self.refresh_now(all);
                 }
             }
-            Action::RefreshAll => self.refresh_queue.extend(self.db.feeds()?),
+            Action::RefreshAll => {
+                let all = self.live_feeds()?;
+                self.refresh_now(all);
+            }
             Action::ToggleRead => {
                 if let Some(&Entry { id, read, .. }) = self.current_entry() {
                     self.mark_read(id, !read)?;
@@ -905,17 +912,52 @@ impl App {
     /// Queue feeds whose last fetch is older than the configured refresh
     /// interval. Does nothing when auto-refresh is disabled.
     pub fn queue_due(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let cutoff = i64::try_from(self.config.general.refresh_interval_mins)
+        let interval = i64::try_from(self.config.general.refresh_interval_mins)
             .ok()
             .filter(|&mins| mins > 0)
-            .and_then(TimeDelta::try_minutes)
-            .and_then(|interval| now.checked_sub_signed(interval));
-        if let Some(cutoff) = cutoff {
-            let due = self.db.feeds()?.into_iter();
-            self.refresh_queue
-                .extend(due.filter(|f| f.last_fetched.is_none_or(|t| t <= cutoff)));
+            .and_then(TimeDelta::try_minutes);
+        if let Some(interval) = interval {
+            self.queue_older_than(now, interval)?;
         }
         Ok(())
+    }
+
+    /// For `refresh_on_start`: refresh feeds not fetched in the last few
+    /// minutes, so restarting dear doesn't refetch everything each time.
+    pub fn queue_startup(&mut self, now: DateTime<Utc>) -> Result<()> {
+        if self.config.general.refresh_on_start {
+            self.queue_older_than(now, TimeDelta::minutes(10))?;
+        }
+        Ok(())
+    }
+
+    /// Queue feeds last fetched more than `age` ago, skipping feeds that are
+    /// gone or backing off.
+    fn queue_older_than(&mut self, now: DateTime<Utc>, age: TimeDelta) -> Result<()> {
+        let Some(cutoff) = now.checked_sub_signed(age) else {
+            return Ok(());
+        };
+        let due = self.db.feeds()?.into_iter().filter(|f| {
+            !f.gone
+                && f.next_fetch_after.is_none_or(|t| t <= now)
+                && f.last_fetched.is_none_or(|t| t <= cutoff)
+        });
+        self.refresh_queue.extend(due);
+        Ok(())
+    }
+
+    /// Queue feeds the user asked to refresh.
+    fn refresh_now(&mut self, feeds: impl IntoIterator<Item = Feed>) {
+        for feed in feeds {
+            self.requested.insert(feed.id);
+            self.refresh_queue.push(feed);
+        }
+    }
+
+    /// Feeds for a manual "refresh all": everything except feeds that are
+    /// gone. Backoff is ignored, since the user asked.
+    fn live_feeds(&self) -> Result<Vec<Feed>> {
+        Ok(self.db.feeds()?.into_iter().filter(|f| !f.gone).collect())
     }
 
     /// Delete old read entries if `delete_read_after_days` is set, returning
@@ -949,18 +991,18 @@ impl App {
 
     /// Store the result of fetching `feed`. Called by the event loop when a
     /// background fetch finishes.
-    pub fn apply_fetch(&mut self, feed: &Feed, result: Result<ParsedFeed>) -> Result<()> {
+    pub fn apply_fetch(&mut self, feed: &Feed, result: FetchResult) -> Result<()> {
         self.in_flight.remove(&feed.id);
-        let outcome = refresh::store(&mut self.db, &self.plugins, feed, result);
-        // Use the stored title: it may be user-set or just learned from the feed.
-        let title = self
-            .db
-            .feed(feed.id)?
-            .map_or_else(|| feed.title.clone(), |f| f.title);
-        match outcome {
-            Ok(None) => {}
-            Ok(Some(n)) => self.status = Some(format!("{title}: {n} new")),
-            Err(e) => self.status = Some(format!("{title}: {e:#}")),
+        let report = refresh::store(&mut self.db, &self.plugins, feed, result, Utc::now())?;
+        let requested = self.requested.remove(&feed.id);
+        // Auto-refreshes only speak up when something happened.
+        if let Some(report) = report.filter(|r| requested || r.is_news()) {
+            // Use the stored title: it may be user-set or just learned.
+            let title = self
+                .db
+                .feed(feed.id)?
+                .map_or_else(|| feed.title.clone(), |f| f.title);
+            self.status = Some(format!("{title}: {}", report.describe()));
         }
         // Don't reload the reader out from under the user; just update counts.
         if matches!(self.view(), View::Reader { .. }) {
@@ -976,7 +1018,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::{SAMPLE_RSS, TEST_URL, parse};
+    use crate::feed::{SAMPLE_RSS, parse};
+
+    /// A successful fetch of `feed` returning `xml`.
+    fn fetched(feed: &Feed, xml: impl AsRef<str>) -> FetchResult {
+        let parsed = parse(xml.as_ref().as_bytes(), &feed.url)?;
+        Ok(crate::feed::Response::ok(&feed.url, parsed))
+    }
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::from(KeyCode::Char(c))
@@ -990,8 +1038,7 @@ mod tests {
     fn app_with_feed() -> (App, Feed) {
         let mut app = app();
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
         (app, feed)
     }
 
@@ -1008,8 +1055,7 @@ mod tests {
         config.keys.insert("down".into(), vec!["x".into()]);
         let mut app = App::new(db, Registry::default(), config).unwrap();
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
         app.handle_key(key('j'));
         assert_eq!(app.selected, 0, "j no longer moves down");
         app.handle_key(key('x'));
@@ -1142,8 +1188,7 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         let more = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>c</guid><title>C</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(more.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, more)).unwrap();
         assert_eq!(app.entries.len(), 3);
         app.handle_key(key('j'));
         let next = app.entries[2].id;
@@ -1250,8 +1295,7 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         let c = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>c</guid><title>C</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(c.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, c)).unwrap();
         let c_id = app.entries.iter().find(|e| e.title == "C").unwrap().id;
         app.db.set_read(c_id, true).unwrap();
         app.reload().unwrap();
@@ -1451,10 +1495,8 @@ mod tests {
                  <item><guid>{g}</guid><title>{g}</title></item></channel></rss>"
             )
         };
-        app.apply_fetch(&a, parse(item("a1").as_bytes(), TEST_URL))
-            .unwrap();
-        app.apply_fetch(&b, parse(item("b1").as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&a, fetched(&a, item("a1"))).unwrap();
+        app.apply_fetch(&b, fetched(&b, item("b1"))).unwrap();
         app.handle_key(key('2'));
         (app, unfiled, [a, b])
     }
@@ -1701,8 +1743,7 @@ mod tests {
         assert_eq!(app.start_refreshes().len(), 1);
         app.handle_key(key('R'));
         assert!(app.start_refreshes().is_empty(), "still in flight");
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
         assert!(app.in_flight.is_empty());
         app.handle_key(key('R'));
         assert_eq!(app.start_refreshes().len(), 1);
@@ -1740,8 +1781,7 @@ mod tests {
         app.handle_key(key('2'));
         let later = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>other</guid><title>Other</title></item></channel></rss>";
-        app.apply_fetch(&feed, parse(later.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, later)).unwrap();
         let far_future = Utc::now() + TimeDelta::days(3650);
 
         assert_eq!(app.cleanup(far_future).unwrap(), Some(0), "off by default");
@@ -1767,8 +1807,7 @@ mod tests {
         );
 
         // Refreshing a feed that still lists them doesn't bring them back.
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
         assert_eq!(app.entries.len(), 1);
     }
 
@@ -1791,8 +1830,7 @@ mod tests {
         let evil = "<rss version=\"2.0\"><channel><title>t</title><item><guid>e</guid>\
             <title>Evil</title><pubDate>Mon, 02 Nov 2099 10:00:00 GMT</pubDate>\
             <link>file:///etc/passwd</link></item></channel></rss>";
-        app.apply_fetch(&feed, parse(evil.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, evil)).unwrap();
         assert_eq!(app.entries[0].title, "Evil");
         app.selected = 0;
         app.handle_key(key('o'));
@@ -1808,6 +1846,101 @@ mod tests {
         let f = app.db.feed(feed.id).unwrap().unwrap();
         assert_eq!(f.last_error.as_deref(), Some("boom"));
         assert_eq!(f.title, "Sample Feed", "title learned from first fetch");
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .starts_with("Sample Feed: boom; next try after")
+        );
+    }
+
+    #[test]
+    fn auto_refresh_skips_gone_and_backing_off_feeds() {
+        let (mut app, feed) = app_with_feed();
+        let gone = app.db.add_feed("https://gone.example/rss", "").unwrap();
+        app.db.mark_gone(gone.id, "gone").unwrap();
+        let now = Utc::now();
+        app.db
+            .record_failure(feed.id, "boom", now + TimeDelta::hours(2))
+            .unwrap();
+
+        app.queue_due(now + TimeDelta::hours(1)).unwrap();
+        assert!(
+            app.start_refreshes().is_empty(),
+            "gone, and backing off for an hour more"
+        );
+        app.queue_due(now + TimeDelta::hours(3)).unwrap();
+        let ids: Vec<_> = app.start_refreshes().iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![feed.id]);
+        app.in_flight.clear();
+
+        // Manual refresh ignores backoff but still skips gone feeds...
+        app.handle_key(key('R'));
+        assert_eq!(app.start_refreshes().len(), 1);
+        app.in_flight.clear();
+        // ...unless you refresh that one feed.
+        app.handle_key(key('2'));
+        app.selected = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == gone.id))
+            .unwrap();
+        app.handle_key(key('r'));
+        assert_eq!(app.start_refreshes()[0].id, gone.id);
+    }
+
+    #[test]
+    fn auto_refresh_is_quiet_unless_something_happened() {
+        let (mut app, feed) = app_with_feed();
+        let not_modified = || {
+            Ok(crate::feed::Response {
+                status: crate::feed::Status::NotModified,
+                url: feed.url.clone(),
+                permanent: true,
+            })
+        };
+        app.status = Some("hello".into());
+        app.apply_fetch(&feed, not_modified()).unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
+        assert_eq!(
+            app.status.as_deref(),
+            Some("hello"),
+            "nothing new: status untouched"
+        );
+
+        let newer = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><guid>n</guid><title>N</title></item></channel></rss>";
+        app.apply_fetch(&feed, fetched(&feed, newer)).unwrap();
+        assert_eq!(app.status.as_deref(), Some("Sample Feed: 1 new"));
+
+        app.apply_fetch(&feed, Err(anyhow::anyhow!("boom")))
+            .unwrap();
+        assert!(
+            app.status.as_deref().unwrap().contains("boom"),
+            "errors are shown"
+        );
+
+        // Asked for by the user: "no changes" is reported.
+        app.handle_key(key('R'));
+        app.start_refreshes();
+        app.apply_fetch(&feed, not_modified()).unwrap();
+        assert_eq!(app.status.as_deref(), Some("Sample Feed: no changes"));
+        // ...but only for that request.
+        app.status = None;
+        app.apply_fetch(&feed, not_modified()).unwrap();
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn refresh_on_start_skips_recently_fetched() {
+        let (mut app, _) = app_with_feed();
+        let never = app.db.add_feed("https://never.example/rss", "").unwrap();
+        app.queue_startup(Utc::now()).unwrap();
+        assert!(app.refresh_queue.is_empty(), "off by default");
+        app.config.general.refresh_on_start = true;
+        app.queue_startup(Utc::now()).unwrap();
+        let ids: Vec<_> = app.start_refreshes().iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![never.id], "the feed fetched just now is skipped");
     }
 
     #[test]
@@ -1819,8 +1952,7 @@ mod tests {
         let newer = "<rss version=\"2.0\"><channel><title>t</title><item><guid>new</guid>\
             <title>Newest</title><pubDate>Mon, 02 Nov 2099 10:00:00 GMT</pubDate></item>\
             </channel></rss>";
-        app.apply_fetch(&feed, parse(newer.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, newer)).unwrap();
         assert_eq!(app.entries.len(), 3);
         assert_eq!(app.entries[app.selected].id, chosen);
     }
@@ -1830,8 +1962,7 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         app.db.delete_feed(feed.id).unwrap();
         app.status = None;
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
         assert_eq!(app.status, None);
     }
 

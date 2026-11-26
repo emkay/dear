@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::model::NewEntry;
 
@@ -12,11 +12,108 @@ pub struct ParsedFeed {
     pub entries: Vec<NewEntry>,
 }
 
-/// Source of raw feed bytes. Abstracted so tests (and plugins in the future)
-/// can supply feeds without hitting the network.
-pub trait Fetcher: Send + Sync {
-    fn fetch(&self, url: &str) -> Result<Vec<u8>>;
+/// What to fetch, with the validators from the last successful fetch so the
+/// server can answer "not modified".
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Request<'a> {
+    pub url: &'a str,
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
 }
+
+/// The outcome of a fetch that reached the server. `B` is the body: raw bytes
+/// from a [`Fetcher`], or a [`ParsedFeed`] once parsed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status<B> {
+    Ok {
+        body: B,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    /// 304: unchanged since the validators we sent.
+    NotModified,
+    /// 410: the feed was removed for good.
+    Gone,
+    /// 429 / 503: come back later, no sooner than `retry_after` if given.
+    Throttled { retry_after: Option<Duration> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Response<B> {
+    pub status: Status<B>,
+    /// URL the response came from, after redirects.
+    pub url: String,
+    /// Every redirect followed was permanent (301 / 308), so the feed should
+    /// be updated to `url`. True when there were no redirects.
+    pub permanent: bool,
+}
+
+impl<B> Response<B> {
+    /// A plain 200 response from `url`, for fetchers that aren't HTTP.
+    pub fn ok(url: &str, body: B) -> Self {
+        Self {
+            status: Status::Ok {
+                body,
+                etag: None,
+                last_modified: None,
+            },
+            url: url.to_string(),
+            permanent: true,
+        }
+    }
+
+    /// The new URL if the feed moved permanently.
+    pub fn moved_to(&self, requested: &str) -> Option<&str> {
+        (self.permanent && self.url != requested).then_some(self.url.as_str())
+    }
+
+    /// Convert the body, e.g. parse it.
+    pub fn try_map<C>(self, f: impl FnOnce(B, &str) -> Result<C>) -> Result<Response<C>> {
+        let status = match self.status {
+            Status::Ok {
+                body,
+                etag,
+                last_modified,
+            } => Status::Ok {
+                body: f(body, &self.url)?,
+                etag,
+                last_modified,
+            },
+            Status::NotModified => Status::NotModified,
+            Status::Gone => Status::Gone,
+            Status::Throttled { retry_after } => Status::Throttled { retry_after },
+        };
+        Ok(Response {
+            status,
+            url: self.url,
+            permanent: self.permanent,
+        })
+    }
+}
+
+/// Source of feeds. Abstracted so tests (and plugins in the future) can
+/// supply feeds without hitting the network. Network failures and
+/// unexpected HTTP statuses are errors.
+pub trait Fetcher: Send + Sync {
+    fn fetch(&self, request: &Request<'_>) -> Result<Response<Vec<u8>>>;
+}
+
+/// `dear/<version>`, plus the project URL once `Cargo.toml` has one, so feed
+/// hosts can tell what is fetching and where to find out more.
+pub fn user_agent() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match env!("CARGO_PKG_REPOSITORY") {
+        "" => format!("dear/{version}"),
+        repo => format!("dear/{version} (+{repo})"),
+    }
+}
+
+const ACCEPT: &str = "application/rss+xml, application/atom+xml, application/feed+json, \
+     application/xml;q=0.9, text/xml;q=0.9, */*;q=0.8";
+const MAX_BODY: u64 = 32 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 10;
+/// Cap on how long a server can ask us to wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub struct HttpFetcher {
     agent: ureq::Agent,
@@ -26,25 +123,95 @@ impl HttpFetcher {
     pub fn new(timeout: Duration) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .user_agent(concat!("dear/", env!("CARGO_PKG_VERSION")))
+            .user_agent(user_agent())
+            .accept(ACCEPT)
+            // Statuses and redirects are handled below, so we can see 304,
+            // 410, 429 and whether a redirect was permanent.
+            .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         Self { agent }
     }
 }
 
+/// Parse `Retry-After`: delay in seconds, or an HTTP date.
+fn retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    let delay = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            (at.with_timezone(&chrono::Utc) - now)
+                .to_std()
+                .unwrap_or_default()
+        }
+    };
+    Some(delay.min(MAX_RETRY_AFTER))
+}
+
 impl Fetcher for HttpFetcher {
-    fn fetch(&self, url: &str) -> Result<Vec<u8>> {
-        let mut resp = self
-            .agent
-            .get(url)
-            .call()
-            .with_context(|| format!("GET {url}"))?;
-        Ok(resp
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()?)
+    fn fetch(&self, request: &Request<'_>) -> Result<Response<Vec<u8>>> {
+        let mut url = url::Url::parse(request.url)
+            .with_context(|| format!("invalid feed URL {:?}", request.url))?;
+        let mut permanent = true;
+        for hop in 0..=MAX_REDIRECTS {
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("refusing to fetch {url}: only http(s) is supported");
+            }
+            let mut req = self.agent.get(url.as_str());
+            // Validators belong to the stored URL, so only send them there.
+            if hop == 0 {
+                if let Some(etag) = request.etag {
+                    req = req.header("If-None-Match", etag);
+                }
+                if let Some(lm) = request.last_modified {
+                    req = req.header("If-Modified-Since", lm);
+                }
+            }
+            let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            let code = resp.status().as_u16();
+            let status = match code {
+                200..=299 => Status::Ok {
+                    etag: header("etag"),
+                    last_modified: header("last-modified"),
+                    body: resp
+                        .body_mut()
+                        .with_config()
+                        .limit(MAX_BODY)
+                        .read_to_vec()
+                        .with_context(|| format!("reading {url}"))?,
+                },
+                304 => Status::NotModified,
+                410 => Status::Gone,
+                429 | 503 => Status::Throttled {
+                    retry_after: header("retry-after")
+                        .and_then(|v| retry_after(&v, chrono::Utc::now())),
+                },
+                301 | 302 | 303 | 307 | 308 => {
+                    let location = header("location")
+                        .with_context(|| format!("HTTP {code} from {url} without a Location"))?;
+                    permanent &= matches!(code, 301 | 308);
+                    url = url
+                        .join(&location)
+                        .with_context(|| format!("bad redirect to {location:?}"))?;
+                    continue;
+                }
+                _ => bail!("HTTP {code} from {url}"),
+            };
+            return Ok(Response {
+                status,
+                url: url.into(),
+                permanent,
+            });
+        }
+        bail!("too many redirects fetching {}", request.url)
     }
 }
 
@@ -196,6 +363,160 @@ mod tests {
         );
         // A stored URL that isn't absolute must not break parsing.
         assert!(parse(rss.as_bytes(), "not a url").is_ok());
+    }
+
+    /// A tiny HTTP/1.1 server on localhost. Returns its base URL and the raw
+    /// requests it has received. Each connection serves one request.
+    fn serve(
+        route: fn(path: &str, request: &str) -> String,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let request = String::from_utf8_lossy(&buf).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(request.clone());
+                let _ = stream.write_all(route(&path, &request).as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn routes(path: &str, request: &str) -> String {
+        match path {
+            // Header names are case-insensitive (ureq sends them lowercase).
+            "/feed"
+                if request
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"") =>
+            {
+                http("304 Not Modified", "", "")
+            }
+            "/feed" => http(
+                "200 OK",
+                "ETag: \"v1\"\r\nLast-Modified: Mon, 02 Nov 2026 10:00:00 GMT\r\n",
+                SAMPLE_RSS,
+            ),
+            "/moved" => http("301 Moved Permanently", "Location: /feed\r\n", ""),
+            "/temp" => http("302 Found", "Location: /feed\r\n", ""),
+            "/chain" => http("308 Permanent Redirect", "Location: /temp\r\n", ""),
+            "/gone" => http("410 Gone", "", ""),
+            "/busy" => http("429 Too Many Requests", "Retry-After: 120\r\n", ""),
+            "/loop" => http("301 Moved Permanently", "Location: /loop\r\n", ""),
+            "/file" => http(
+                "301 Moved Permanently",
+                "Location: file:///etc/passwd\r\n",
+                "",
+            ),
+            _ => http("500 Internal Server Error", "", ""),
+        }
+    }
+
+    #[test]
+    fn http_fetcher_statuses_and_headers() {
+        let (base, seen) = serve(routes);
+        let fetcher = HttpFetcher::new(Duration::from_secs(5));
+        let get = |path: &str, etag: Option<&str>| {
+            let url = format!("{base}{path}");
+            fetcher.fetch(&Request {
+                url: &url,
+                etag,
+                last_modified: None,
+            })
+        };
+
+        let r = get("/feed", None).unwrap();
+        let Status::Ok {
+            body,
+            etag,
+            last_modified,
+        } = r.status
+        else {
+            panic!("expected 200");
+        };
+        assert_eq!(body, SAMPLE_RSS.as_bytes());
+        assert_eq!(etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            last_modified.as_deref(),
+            Some("Mon, 02 Nov 2026 10:00:00 GMT")
+        );
+        let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(request.contains(&format!("user-agent: {}", user_agent()).to_ascii_lowercase()));
+        assert!(request.contains("accept: application/rss+xml"), "{request}");
+
+        assert_eq!(
+            get("/feed", Some("\"v1\"")).unwrap().status,
+            Status::NotModified
+        );
+
+        let moved = get("/moved", None).unwrap();
+        assert_eq!(moved.url, format!("{base}/feed"));
+        assert!(moved.permanent);
+        assert_eq!(
+            moved.moved_to(&format!("{base}/moved")),
+            Some(format!("{base}/feed").as_str())
+        );
+        let temp = get("/temp", None).unwrap();
+        assert!(!temp.permanent, "302 is temporary");
+        assert!(
+            !get("/chain", None).unwrap().permanent,
+            "one temporary hop is enough"
+        );
+
+        assert_eq!(get("/gone", None).unwrap().status, Status::Gone);
+        assert_eq!(
+            get("/busy", None).unwrap().status,
+            Status::Throttled {
+                retry_after: Some(Duration::from_secs(120))
+            }
+        );
+        let err = |path| format!("{:#}", get(path, None).unwrap_err());
+        assert!(err("/error").contains("HTTP 500"), "{}", err("/error"));
+        assert!(err("/loop").contains("too many redirects"));
+        assert!(err("/file").contains("only http(s)"));
+    }
+
+    #[test]
+    fn retry_after_formats() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(retry_after("90", now), Some(Duration::from_secs(90)));
+        assert_eq!(
+            retry_after("Thu, 26 Nov 2026 10:05:00 GMT", now),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            retry_after("Thu, 26 Nov 2026 09:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_after("99999999999", now),
+            Some(MAX_RETRY_AFTER),
+            "capped"
+        );
+        assert_eq!(retry_after("soon", now), None);
     }
 
     #[test]

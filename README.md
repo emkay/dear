@@ -63,6 +63,28 @@ names (`Enter`, `Esc`, `Tab`, `Space`, `Up`, `PageDown`, `F1`, ...) and
 `Ctrl-` / `Alt-` prefixes. Ctrl-C always quits, and keys inside prompts and
 forms are fixed. The footer and `?` help show the configured keys.
 
+## Fetching
+
+dear tries to be a polite feed reader:
+
+- It sends `If-None-Match` / `If-Modified-Since` with the validators from the
+  last fetch, so unchanged feeds cost the server a `304 Not Modified`.
+- At most `general.max_concurrent_fetches` feeds (default 4) are fetched at
+  once, with at most `general.max_fetches_per_host` (default 1) requests to
+  any one host.
+- Auto-refreshes stay out of the status line unless something happened (new
+  entries, an error, a moved or gone feed); a refresh you ask for always
+  reports, including "no changes".
+- Permanent redirects (301 / 308) update the stored feed URL; temporary ones
+  don't.
+- Failed fetches back off (5 minutes, doubling, up to a day), and a server's
+  `429` / `503` `Retry-After` is honoured. Auto-refresh skips feeds that are
+  backing off; a manual `r` / `R` retries them.
+- A feed that returns `410 Gone` is marked `✗` and no longer refreshed
+  automatically (or by `R` / `dear refresh`); `r` on it retries it.
+- Requests identify as `dear/<version>`, with the project URL once
+  `Cargo.toml` has a `repository`.
+
 ## Dashboard and archiving
 
 The dashboard is an inbox: it shows every entry you haven't archived, with read

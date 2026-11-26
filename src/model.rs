@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Feed {
     pub id: i64,
     pub url: String,
@@ -11,6 +11,16 @@ pub struct Feed {
     pub folder: Option<String>,
     pub last_fetched: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// HTTP validators from the last successful fetch, sent back so the
+    /// server can answer 304 Not Modified.
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Consecutive failed fetches; drives the backoff.
+    pub failures: i64,
+    /// Don't auto-refresh before this (backoff or the server's Retry-After).
+    pub next_fetch_after: Option<DateTime<Utc>>,
+    /// The server said the feed is gone (HTTP 410); not auto-refreshed.
+    pub gone: bool,
 }
 
 /// A feed plus its read/unread counts.

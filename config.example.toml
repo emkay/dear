@@ -4,10 +4,14 @@
 # database = "/path/to/dear.db"
 
 [general]
+# Refresh feeds not fetched in the last 10 minutes when the TUI starts.
 refresh_on_start = true
 # Refresh feeds older than this many minutes while the TUI is open; 0 = off.
 refresh_interval_mins = 30
 timeout_secs = 20
+# Feeds fetched at once, and requests sent to any one host at once.
+max_concurrent_fetches = 4
+max_fetches_per_host = 1
 # Delete archived entries older than this many days. Starred entries and the
 # dashboard (inbox) are never touched, and deleted entries never come back.
 # 0 = keep all.

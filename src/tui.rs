@@ -19,10 +19,9 @@ const DUE_CHECK_EVERY: Duration = Duration::from_secs(60);
 const CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
-    let refresher = Refresher::new(fetcher);
-    if app.config.general.refresh_on_start {
-        app.refresh_queue.extend(app.db.feeds()?);
-    }
+    let g = &app.config.general;
+    let refresher = Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+    app.queue_startup(Utc::now())?;
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &refresher);
     ratatui::restore();
@@ -54,7 +53,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, refresher: &Refresh
         for feed in app.start_refreshes() {
             refresher.spawn(feed);
         }
-        while let Ok(done) = refresher.rx.try_recv() {
+        while let Some(done) = refresher.try_recv() {
             if let Err(e) = app.apply_fetch(&done.feed, done.result) {
                 app.status = Some(format!("error: {e:#}"));
             }

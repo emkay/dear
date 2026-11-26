@@ -9,10 +9,10 @@ use clap::{Parser, Subcommand};
 use dear::app::App;
 use dear::config::{Config, MAX_DAYS, days_before};
 use dear::db::Db;
-use dear::feed::HttpFetcher;
 use dear::feed::clean_line;
+use dear::feed::{Fetcher, HttpFetcher};
 use dear::plugin::{self, Registry};
-use dear::refresh::refresh_feed;
+use dear::refresh::{Outcome, Refresher, refresh_feed, store};
 
 #[derive(Parser)]
 #[command(version, about = "A terminal RSS reader")]
@@ -97,19 +97,27 @@ fn main() -> Result<()> {
         .map_err(|unknown| anyhow!("unknown plugin(s) in config: {}", unknown.join(", ")))?;
     let db_path = config.database_path()?;
     let mut db = Db::open(&db_path)?;
-    let fetcher = HttpFetcher::new(Duration::from_secs(config.general.timeout_secs));
+    let fetcher: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(Duration::from_secs(
+        config.general.timeout_secs,
+    )));
 
     match cli.command {
         None => {
             let app = App::new(db, plugins, config)?;
-            dear::tui::run(app, Arc::new(fetcher))?;
+            dear::tui::run(app, fetcher)?;
         }
         Some(Command::Add { url, title, folder }) => {
             let feed = db.add_feed(&url, &title)?;
             db.set_folder(feed.id, folder.as_deref())?;
             println!("added feed {}", feed.id);
-            let n = refresh_feed(&mut db, &fetcher, &plugins, &feed).context("fetching feed")?;
-            println!("fetched {n} entries");
+            let report = refresh_feed(&mut db, &*fetcher, &plugins, &feed)?;
+            match report.outcome {
+                Outcome::Failed { error, .. } => {
+                    bail!("fetching feed: {}", clean_line(&error))
+                }
+                Outcome::Gone => bail!("fetching feed: gone (HTTP 410)"),
+                _ => println!("fetched: {}", clean_line(&report.describe())),
+            }
         }
         Some(Command::Import { file }) => {
             let xml = std::fs::read_to_string(&file)
@@ -133,13 +141,14 @@ fn main() -> Result<()> {
             for s in db.feed_summaries()? {
                 // Titles, URLs and folders can come from feeds or OPML files:
                 // strip control characters before printing them.
+                let gone = if s.feed.gone { " (gone)" } else { "" };
                 let folder = s
                     .feed
                     .folder
                     .map(|f| format!("[{}] ", clean_line(&f)))
                     .unwrap_or_default();
                 println!(
-                    "{:>4}  {:>4}/{:<4}  {folder}{}  <{}>",
+                    "{:>4}  {:>4}/{:<4}  {folder}{}{gone}  <{}>",
                     s.feed.id,
                     s.unread,
                     s.total,
@@ -153,15 +162,36 @@ fn main() -> Result<()> {
             println!("removed feed {id}");
         }
         Some(Command::Refresh) => {
-            for feed in db.feeds()? {
-                match refresh_feed(&mut db, &fetcher, &plugins, &feed) {
-                    Ok(n) => println!("{}: {n} new", clean_line(&feed.title)),
-                    Err(e) => eprintln!(
-                        "{}: {}",
-                        clean_line(&feed.title),
-                        clean_line(&format!("{e:#}"))
-                    ),
+            // Fetch in parallel (bounded, one request per host); store and
+            // report each feed as it finishes.
+            let (live, gone): (Vec<_>, Vec<_>) = db.feeds()?.into_iter().partition(|f| !f.gone);
+            let g = &config.general;
+            let refresher =
+                Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+            for feed in &live {
+                refresher.spawn(feed.clone());
+            }
+            for _ in 0..live.len() {
+                let Some(done) = refresher.recv() else { break };
+                let Some(report) = store(&mut db, &plugins, &done.feed, done.result, Utc::now())?
+                else {
+                    continue;
+                };
+                let line = format!(
+                    "{}: {}",
+                    clean_line(&done.feed.title),
+                    clean_line(&report.describe())
+                );
+                match report.outcome {
+                    Outcome::Failed { .. } => eprintln!("{line}"),
+                    _ => println!("{line}"),
                 }
+            }
+            if !gone.is_empty() {
+                println!(
+                    "skipped {} feeds that are gone (HTTP 410); `dear list` shows them",
+                    gone.len()
+                );
             }
             if let Some(cutoff) = config.general.delete_read_before(Utc::now()) {
                 println!(

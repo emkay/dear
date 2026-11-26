@@ -1,114 +1,345 @@
 //! Fetching feeds and storing the results.
 //!
-//! Network I/O and parsing happen on worker threads; results are sent back
-//! over a channel so that all database writes stay on the main thread.
+//! A fixed pool of worker threads fetches and parses feeds, with at most
+//! one request per host at a time. Results come back over a channel so all
+//! database writes stay on the caller's thread.
 
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use crate::db::Db;
-use crate::feed::{self, Fetcher, ParsedFeed};
+use crate::feed::{self, Fetcher, ParsedFeed, Request, Response, Status};
 use crate::model::Feed;
 use crate::plugin::Registry;
 
+pub type FetchResult = Result<Response<ParsedFeed>>;
+
 pub struct Done {
     pub feed: Feed,
-    pub result: Result<ParsedFeed>,
+    pub result: FetchResult,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: VecDeque<Feed>,
+    busy_hosts: HashMap<String, usize>,
+    closed: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+    /// Requests in flight per host. Many feeds can share a host (YouTube,
+    /// Substack, GitHub); hitting it with several at once is how readers get
+    /// rate limited.
+    per_host: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        // Workers never panic while holding the lock (fetching happens
+        // outside it), so a poisoned lock still holds consistent data.
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The host a feed is fetched from, for the per-host limit.
+fn host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| url.to_string())
 }
 
 pub struct Refresher {
-    fetcher: Arc<dyn Fetcher>,
-    tx: Sender<Done>,
-    pub rx: Receiver<Done>,
+    shared: Arc<Shared>,
+    rx: Receiver<Done>,
 }
 
 impl Refresher {
-    pub fn new(fetcher: Arc<dyn Fetcher>) -> Self {
-        let (tx, rx) = channel();
-        Self { fetcher, tx, rx }
-    }
-
-    /// Fetch `feed` on a new thread. Exactly one `Done` is always sent back,
-    /// even if fetching or parsing panics.
-    pub fn spawn(&self, feed: Feed) {
-        let fetcher = Arc::clone(&self.fetcher);
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| fetch(&*fetcher, &feed.url)))
-                .unwrap_or_else(|_| Err(anyhow!("fetch panicked")));
-            // Receiver gone means the app is shutting down; nothing to do.
-            let _ = tx.send(Done { feed, result });
+    /// Start `workers` fetch threads, sending at most `per_host` requests
+    /// to any one host at a time (both at least one).
+    pub fn new(fetcher: Arc<dyn Fetcher>, workers: usize, per_host: usize) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::default(),
+            changed: Condvar::new(),
+            per_host: per_host.max(1),
         });
+        let (tx, rx) = channel();
+        for i in 0..workers.max(1) {
+            let (shared, fetcher, tx) = (Arc::clone(&shared), Arc::clone(&fetcher), tx.clone());
+            thread::Builder::new()
+                .name(format!("dear-fetch-{i}"))
+                .spawn(move || worker(&shared, &*fetcher, &tx))
+                .expect("spawning a fetch thread");
+        }
+        Self { shared, rx }
+    }
+
+    /// Queue `feed` for fetching. Exactly one `Done` comes back for it.
+    pub fn spawn(&self, feed: Feed) {
+        self.shared.lock().pending.push_back(feed);
+        self.shared.changed.notify_all();
+    }
+
+    /// A finished fetch, if any, without waiting.
+    pub fn try_recv(&self) -> Option<Done> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Wait for the next finished fetch.
+    pub fn recv(&self) -> Option<Done> {
+        self.rx.recv().ok()
     }
 }
 
-fn fetch(fetcher: &dyn Fetcher, url: &str) -> Result<ParsedFeed> {
-    feed::parse(&fetcher.fetch(url)?, url)
+impl Drop for Refresher {
+    fn drop(&mut self) {
+        // Idle workers exit; busy ones finish their request (bounded by the
+        // HTTP timeout) and exit. They are not joined, so quitting is instant.
+        self.shared.lock().closed = true;
+        self.shared.changed.notify_all();
+    }
 }
 
-/// Store the result of fetching `feed`: run plugins, insert new entries and
-/// record the fetch time or error.
+fn worker(shared: &Shared, fetcher: &dyn Fetcher, tx: &Sender<Done>) {
+    loop {
+        let (feed, host) = {
+            let mut queue = shared.lock();
+            loop {
+                if queue.closed {
+                    return;
+                }
+                let free = |f: &Feed| {
+                    queue.busy_hosts.get(&host(&f.url)).copied().unwrap_or(0) < shared.per_host
+                };
+                if let Some(i) = queue.pending.iter().position(free) {
+                    let feed = queue.pending.remove(i).expect("index from position");
+                    let host = host(&feed.url);
+                    *queue.busy_hosts.entry(host.clone()).or_default() += 1;
+                    break (feed, host);
+                }
+                queue = shared
+                    .changed
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| fetch(fetcher, &feed)))
+            .unwrap_or_else(|_| Err(anyhow!("fetch panicked")));
+        {
+            let mut queue = shared.lock();
+            if let Some(n) = queue.busy_hosts.get_mut(&host) {
+                *n -= 1;
+                if *n == 0 {
+                    queue.busy_hosts.remove(&host);
+                }
+            }
+        }
+        shared.changed.notify_all();
+        if tx.send(Done { feed, result }).is_err() {
+            return; // nobody is listening any more
+        }
+    }
+}
+
+/// Fetch `feed` (conditionally, using its stored validators) and parse it.
+fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
+    let request = Request {
+        url: &feed.url,
+        etag: feed.etag.as_deref(),
+        last_modified: feed.last_modified.as_deref(),
+    };
+    fetcher
+        .fetch(&request)?
+        .try_map(|bytes, url| feed::parse(&bytes, url))
+}
+
+/// What a fetch did to a feed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Updated {
+        new: usize,
+    },
+    NotModified,
+    /// HTTP 410; the feed is no longer refreshed automatically.
+    Gone,
+    /// Failed or throttled; not retried automatically before `retry_at`.
+    Failed {
+        error: String,
+        retry_at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub outcome: Outcome,
+    /// The feed permanently moved, and its stored URL was updated.
+    pub moved_to: Option<String>,
+}
+
+impl Report {
+    /// Whether this is worth telling the user about unprompted: anything
+    /// but "fetched, nothing new".
+    pub fn is_news(&self) -> bool {
+        self.moved_to.is_some()
+            || !matches!(
+                self.outcome,
+                Outcome::NotModified | Outcome::Updated { new: 0 }
+            )
+    }
+
+    /// A short description for the status line or CLI output.
+    pub fn describe(&self) -> String {
+        let mut text = match &self.outcome {
+            Outcome::Updated { new } => format!("{new} new"),
+            Outcome::NotModified => "no changes".to_string(),
+            Outcome::Gone => "gone (HTTP 410); no longer refreshed automatically".to_string(),
+            Outcome::Failed { error, retry_at } => {
+                let at = retry_at.with_timezone(&Local);
+                let when = if *retry_at - Utc::now() < TimeDelta::hours(24) {
+                    at.format("%H:%M")
+                } else {
+                    at.format("%Y-%m-%d %H:%M")
+                };
+                format!("{error}; next try after {when}")
+            }
+        };
+        if let Some(url) = &self.moved_to {
+            text.push_str(&format!("; moved to {url}"));
+        }
+        text
+    }
+}
+
+/// How long to wait after the `failures`-th consecutive failure: 5 minutes,
+/// doubling, at most a day.
+fn backoff(failures: i64) -> TimeDelta {
+    let doublings = u32::try_from(failures.clamp(1, 10) - 1).unwrap_or(0);
+    (TimeDelta::minutes(5) * 2_i32.pow(doublings)).min(TimeDelta::days(1))
+}
+
+/// Store the result of fetching `feed`: insert new entries (after
+/// plugins), update validators, follow permanent moves, mark the feed gone,
+/// or record a failure with its backoff.
 ///
 /// Returns `Ok(None)` if the feed was deleted or its URL changed while the
-/// fetch was in flight; the result is then stale and is dropped. A fetch
-/// error is recorded on the feed and returned.
+/// fetch was in flight; the result is then stale and is dropped. Errors are
+/// database errors only: fetch failures are a [`Outcome::Failed`] report.
 pub fn store(
     db: &mut Db,
     plugins: &Registry,
     feed: &Feed,
-    result: Result<ParsedFeed>,
-) -> Result<Option<usize>> {
-    if db
-        .feed(feed.id)?
-        .is_none_or(|current| current.url != feed.url)
-    {
+    result: FetchResult,
+    now: DateTime<Utc>,
+) -> Result<Option<Report>> {
+    let Some(current) = db.feed(feed.id)?.filter(|c| c.url == feed.url) else {
         return Ok(None);
-    }
-    match result {
-        Ok(parsed) => {
-            let mut entries = parsed.entries;
-            plugins.entries_fetched(feed, &mut entries);
-            let n = db.insert_entries(feed.id, &entries)?;
-            db.record_fetch(feed.id, parsed.title.as_deref(), None)?;
-            Ok(Some(n))
-        }
+    };
+    let failed = |db: &Db, error: String, at_least: Option<TimeDelta>| -> Result<Outcome> {
+        let wait = backoff(current.failures + 1).max(at_least.unwrap_or_default());
+        let retry_at = now + wait;
+        db.record_failure(feed.id, &error, retry_at)?;
+        Ok(Outcome::Failed { error, retry_at })
+    };
+    let response = match result {
+        Ok(response) => response,
         Err(e) => {
-            db.record_fetch(feed.id, None, Some(&format!("{e:#}")))?;
-            Err(e)
+            let outcome = failed(db, format!("{e:#}"), None)?;
+            return Ok(Some(Report {
+                outcome,
+                moved_to: None,
+            }));
         }
-    }
+    };
+    let moved_to = response.moved_to(&feed.url).map(str::to_string);
+    let outcome = match response.status {
+        Status::Ok {
+            body,
+            etag,
+            last_modified,
+        } => {
+            let mut entries = body.entries;
+            plugins.entries_fetched(feed, &mut entries);
+            let new = db.insert_entries(feed.id, &entries)?;
+            db.record_success(
+                feed.id,
+                body.title.as_deref(),
+                etag.as_deref(),
+                last_modified.as_deref(),
+            )?;
+            Outcome::Updated { new }
+        }
+        Status::NotModified => {
+            db.record_not_modified(feed.id)?;
+            Outcome::NotModified
+        }
+        Status::Gone => {
+            db.mark_gone(feed.id, "gone (HTTP 410)")?;
+            Outcome::Gone
+        }
+        Status::Throttled { retry_after } => {
+            let at_least = retry_after.and_then(|d| TimeDelta::from_std(d).ok());
+            failed(db, "server asked us to slow down".to_string(), at_least)?
+        }
+    };
+    let ok = matches!(outcome, Outcome::Updated { .. } | Outcome::NotModified);
+    let moved_to = match moved_to {
+        Some(url) if ok && db.move_feed(feed.id, &url)? => Some(url),
+        _ => None,
+    };
+    Ok(Some(Report { outcome, moved_to }))
 }
 
-/// Fetch and store one feed synchronously. Returns the number of new entries.
+/// Fetch and store one feed synchronously.
 pub fn refresh_feed(
     db: &mut Db,
     fetcher: &dyn Fetcher,
     plugins: &Registry,
     feed: &Feed,
-) -> Result<usize> {
-    let result = fetch(fetcher, &feed.url);
-    Ok(store(db, plugins, feed, result)?.unwrap_or(0))
+) -> Result<Report> {
+    let result = fetch(fetcher, feed);
+    store(db, plugins, feed, result, Utc::now())?.context("feed was removed while fetching")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::feed::SAMPLE_RSS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    struct Static;
-    impl Fetcher for Static {
-        fn fetch(&self, url: &str) -> Result<Vec<u8>> {
-            match url {
-                "bad" => anyhow::bail!("404"),
-                "panic" => panic!("parser bug"),
-                _ => Ok(SAMPLE_RSS.as_bytes().to_vec()),
-            }
+    /// A fetcher built from a closure.
+    struct FnFetcher<F>(F);
+    impl<F> Fetcher for FnFetcher<F>
+    where
+        F: Fn(&Request<'_>) -> Result<Response<Vec<u8>>> + Send + Sync,
+    {
+        fn fetch(&self, request: &Request<'_>) -> Result<Response<Vec<u8>>> {
+            (self.0)(request)
         }
+    }
+
+    fn sample(request: &Request<'_>) -> Result<Response<Vec<u8>>> {
+        match request.url {
+            "bad" => anyhow::bail!("404"),
+            "panic" => panic!("parser bug"),
+            url => Ok(Response::ok(url, SAMPLE_RSS.as_bytes().to_vec())),
+        }
+    }
+
+    fn with_status(url: &str, status: Status<Vec<u8>>) -> Result<Response<Vec<u8>>> {
+        Ok(Response {
+            status,
+            url: url.to_string(),
+            permanent: true,
+        })
     }
 
     #[test]
@@ -116,8 +347,16 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let feed = db.add_feed("good", "").unwrap();
         let plugins = Registry::from_names(&["strip-tracking".into()]).unwrap();
-        assert_eq!(refresh_feed(&mut db, &Static, &plugins, &feed).unwrap(), 2);
-        assert_eq!(refresh_feed(&mut db, &Static, &plugins, &feed).unwrap(), 0);
+        let fetcher = FnFetcher(sample);
+        let new = |r: Report| r.outcome;
+        assert_eq!(
+            new(refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap()),
+            Outcome::Updated { new: 2 }
+        );
+        assert_eq!(
+            new(refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap()),
+            Outcome::Updated { new: 0 }
+        );
         let entries = db.entries_for_feed(feed.id).unwrap();
         assert!(
             entries
@@ -127,41 +366,204 @@ mod tests {
     }
 
     #[test]
-    fn sync_refresh_records_error() {
+    fn failures_back_off() {
         let mut db = Db::open_in_memory().unwrap();
         let feed = db.add_feed("bad", "").unwrap();
-        assert!(refresh_feed(&mut db, &Static, &Registry::default(), &feed).is_err());
-        assert!(db.feed(feed.id).unwrap().unwrap().last_error.is_some());
+        let plugins = Registry::default();
+        let now = Utc::now();
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            let result = fetch(&FnFetcher(sample), &feed);
+            let report = store(&mut db, &plugins, &feed, result, now)
+                .unwrap()
+                .unwrap();
+            let Outcome::Failed { error, retry_at } = report.outcome else {
+                panic!("expected a failure");
+            };
+            assert_eq!(error, "404");
+            waits.push((retry_at - now).num_minutes());
+        }
+        assert_eq!(waits, vec![5, 10, 20]);
+        let f = db.feed(feed.id).unwrap().unwrap();
+        assert_eq!((f.failures, f.last_error.as_deref()), (3, Some("404")));
+        assert_eq!(backoff(50), TimeDelta::days(1), "capped");
+    }
+
+    #[test]
+    fn conditional_get_round_trip() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.com/rss", "").unwrap();
+        let fetcher = FnFetcher(|r: &Request<'_>| match r.etag {
+            Some("\"v1\"") => with_status(r.url, Status::NotModified),
+            _ => with_status(
+                r.url,
+                Status::Ok {
+                    body: SAMPLE_RSS.as_bytes().to_vec(),
+                    etag: Some("\"v1\"".into()),
+                    last_modified: Some("Mon, 02 Nov 2026 10:00:00 GMT".into()),
+                },
+            ),
+        });
+        let plugins = Registry::default();
+        let first = refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap();
+        assert_eq!(first.outcome, Outcome::Updated { new: 2 });
+        let feed = db.feed(feed.id).unwrap().unwrap();
+        assert_eq!(feed.etag.as_deref(), Some("\"v1\""));
+        let second = refresh_feed(&mut db, &fetcher, &plugins, &feed).unwrap();
+        assert_eq!(second.outcome, Outcome::NotModified);
+        assert_eq!(second.describe(), "no changes");
+    }
+
+    #[test]
+    fn gone_throttled_and_moved() {
+        let mut db = Db::open_in_memory().unwrap();
+        let plugins = Registry::default();
+        let now = Utc::now();
+        let store_status =
+            |db: &mut Db, feed: &Feed, status: Status<Vec<u8>>, url: &str, permanent| {
+                let response = Response {
+                    status,
+                    url: url.to_string(),
+                    permanent,
+                }
+                .try_map(|b, u| feed::parse(&b, u));
+                store(db, &plugins, feed, response, now).unwrap().unwrap()
+            };
+
+        let gone = db.add_feed("https://gone.example/rss", "").unwrap();
+        let r = store_status(&mut db, &gone, Status::Gone, &gone.url, true);
+        assert_eq!(r.outcome, Outcome::Gone);
+        assert!(db.feed(gone.id).unwrap().unwrap().gone);
+
+        let slow = db.add_feed("https://slow.example/rss", "").unwrap();
+        let throttled = Status::Throttled {
+            retry_after: Some(Duration::from_secs(2 * 3600)),
+        };
+        let r = store_status(&mut db, &slow, throttled, &slow.url, true);
+        let Outcome::Failed { retry_at, .. } = r.outcome else {
+            panic!("throttling is a failure");
+        };
+        assert_eq!(
+            (retry_at - now).num_minutes(),
+            120,
+            "Retry-After beats the 5 min backoff"
+        );
+
+        let ok = || Status::Ok {
+            body: SAMPLE_RSS.as_bytes().to_vec(),
+            etag: None,
+            last_modified: None,
+        };
+        let old = db.add_feed("http://old.example/rss", "").unwrap();
+        let r = store_status(&mut db, &old, ok(), "https://new.example/rss", true);
+        assert_eq!(r.moved_to.as_deref(), Some("https://new.example/rss"));
+        assert!(r.describe().ends_with("moved to https://new.example/rss"));
+        assert_eq!(
+            db.feed(old.id).unwrap().unwrap().url,
+            "https://new.example/rss"
+        );
+
+        let temp = db.add_feed("http://temp.example/rss", "").unwrap();
+        let r = store_status(&mut db, &temp, ok(), "https://elsewhere.example/rss", false);
+        assert_eq!(r.moved_to, None, "temporary redirects don't move the feed");
+        assert_eq!(db.feed(temp.id).unwrap().unwrap().url, temp.url);
     }
 
     #[test]
     fn stale_results_are_dropped() {
         let mut db = Db::open_in_memory().unwrap();
         let plugins = Registry::default();
-        let parsed = || fetch(&Static, "good");
+        let parsed = |url: &str| {
+            fetch(
+                &FnFetcher(sample),
+                &Feed {
+                    url: url.into(),
+                    ..Feed::default()
+                },
+            )
+        };
 
         let deleted = db.add_feed("good", "").unwrap();
         db.delete_feed(deleted.id).unwrap();
-        assert_eq!(store(&mut db, &plugins, &deleted, parsed()).unwrap(), None);
+        assert_eq!(
+            store(&mut db, &plugins, &deleted, parsed("good"), Utc::now()).unwrap(),
+            None
+        );
 
         let edited = db.add_feed("old-url", "").unwrap();
         db.update_feed(edited.id, "new-url", "").unwrap();
-        assert_eq!(store(&mut db, &plugins, &edited, parsed()).unwrap(), None);
+        assert_eq!(
+            store(&mut db, &plugins, &edited, parsed("old-url"), Utc::now()).unwrap(),
+            None
+        );
         assert_eq!(db.stats().unwrap().entries, 0);
     }
 
     #[test]
     fn background_refresh() {
-        let r = Refresher::new(Arc::new(Static));
+        let r = Refresher::new(Arc::new(FnFetcher(sample)), 2, 1);
         let db = Db::open_in_memory().unwrap();
         for url in ["good", "bad", "panic"] {
             r.spawn(db.add_feed(url, "").unwrap());
         }
         let mut ok = 0;
         for _ in 0..3 {
-            let done = r.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = r.recv().unwrap();
             ok += usize::from(done.result.is_ok());
         }
-        assert_eq!(ok, 1);
+        assert_eq!(ok, 1, "a panicking fetch still reports back");
+    }
+
+    #[test]
+    fn pool_limits_concurrency_per_host() {
+        for per_host in [1, 2] {
+            let (max_host, max_total) = run_pool(4, per_host);
+            assert_eq!(max_host, per_host, "per-host limit {per_host}");
+            assert!(max_total <= 4, "never more than the pool size");
+            assert!(max_total >= 2, "hosts are fetched in parallel");
+        }
+    }
+
+    /// Fetch 4 hosts x 4 feeds with a pool of `workers`; returns the most
+    /// requests seen at once for one host and overall.
+    fn run_pool(workers: usize, per_host: usize) -> (usize, usize) {
+        let running: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let max_per_host = Arc::new(AtomicUsize::new(0));
+        let max_total = Arc::new(AtomicUsize::new(0));
+        let fetcher = {
+            let (running, max_per_host, max_total) = (
+                Arc::clone(&running),
+                Arc::clone(&max_per_host),
+                Arc::clone(&max_total),
+            );
+            FnFetcher(move |r: &Request<'_>| {
+                let h = host(r.url);
+                {
+                    let mut running = running.lock().unwrap();
+                    *running.entry(h.clone()).or_default() += 1;
+                    max_per_host.fetch_max(running[&h], Ordering::SeqCst);
+                    max_total.fetch_max(running.values().sum(), Ordering::SeqCst);
+                }
+                thread::sleep(Duration::from_millis(20));
+                *running.lock().unwrap().get_mut(&h).unwrap() -= 1;
+                Ok(Response::ok(r.url, SAMPLE_RSS.as_bytes().to_vec()))
+            })
+        };
+        let refresher = Refresher::new(Arc::new(fetcher), workers, per_host);
+        let db = Db::open_in_memory().unwrap();
+        let mut n = 0;
+        for host in ["a.example", "b.example", "c.example", "d.example"] {
+            for i in 0..4 {
+                refresher.spawn(db.add_feed(&format!("https://{host}/{i}"), "").unwrap());
+                n += 1;
+            }
+        }
+        for _ in 0..n {
+            assert!(refresher.recv().unwrap().result.is_ok());
+        }
+        (
+            max_per_host.load(Ordering::SeqCst),
+            max_total.load(Ordering::SeqCst),
+        )
     }
 }

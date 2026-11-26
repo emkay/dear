@@ -35,6 +35,10 @@ pub struct General {
     pub refresh_interval_mins: u64,
     /// HTTP timeout in seconds when fetching feeds.
     pub timeout_secs: u64,
+    /// How many feeds to fetch at once.
+    pub max_concurrent_fetches: usize,
+    /// How many requests to send to one host at once.
+    pub max_fetches_per_host: usize,
     /// Delete archived entries older than this many days. Starred entries
     /// and anything still on the dashboard are never deleted, and deleted
     /// ones are not re-added by later refreshes. `0` keeps everything.
@@ -66,6 +70,8 @@ impl Default for General {
             refresh_on_start: false,
             refresh_interval_mins: 30,
             timeout_secs: 20,
+            max_concurrent_fetches: 4,
+            max_fetches_per_host: 1,
             delete_read_after_days: 0,
         }
     }
@@ -129,6 +135,12 @@ impl Config {
         }
         if g.refresh_interval_mins > MAX_DAYS * 24 * 60 {
             bail!("general.refresh_interval_mins is too large");
+        }
+        if !(1..=32).contains(&g.max_concurrent_fetches) {
+            bail!("general.max_concurrent_fetches must be between 1 and 32");
+        }
+        if !(1..=32).contains(&g.max_fetches_per_host) {
+            bail!("general.max_fetches_per_host must be between 1 and 32");
         }
         if g.timeout_secs == 0 {
             bail!("general.timeout_secs must be at least 1");
@@ -206,6 +218,9 @@ mod tests {
         let err = Config::parse("[ui]\ndate_format = \"%Q\"").unwrap_err();
         assert!(err.to_string().contains("ui.date_format"), "{err}");
         assert!(Config::parse("[general]\ntimeout_secs = 0").is_err());
+        assert!(Config::parse("[general]\nmax_concurrent_fetches = 0").is_err());
+        assert!(Config::parse("[general]\nmax_fetches_per_host = 0").is_err());
+        assert_eq!(Config::default().general.max_fetches_per_host, 1);
     }
 
     #[test]

@@ -73,6 +73,14 @@ ALTER TABLE entries ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 UPDATE entries SET archived = 1 WHERE read = 1;
 CREATE INDEX entries_inbox ON entries(archived, published);
 "#,
+    // 8: polite fetching: conditional GET, backoff, feeds that are gone
+    r#"
+ALTER TABLE feeds ADD COLUMN etag TEXT;
+ALTER TABLE feeds ADD COLUMN last_modified TEXT;
+ALTER TABLE feeds ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feeds ADD COLUMN next_fetch_after TEXT;
+ALTER TABLE feeds ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -95,7 +103,7 @@ pub struct Db {
     conn: Connection,
 }
 
-/// Feeds without a title use their URL, which `record_fetch` later replaces
+/// Feeds without a title use their URL, which `record_success` later replaces
 /// with the feed's own title.
 fn title_or_url<'a>(title: &'a str, url: &'a str) -> &'a str {
     match title.trim() {
@@ -133,6 +141,11 @@ fn feed_from_row(r: &Row<'_>) -> rusqlite::Result<Feed> {
         folder: r.get("folder")?,
         last_fetched: parse_ts(r.get("last_fetched")?),
         last_error: r.get("last_error")?,
+        etag: r.get("etag")?,
+        last_modified: r.get("last_modified")?,
+        failures: r.get("failures")?,
+        next_fetch_after: parse_ts(r.get("next_fetch_after")?),
+        gone: r.get("gone")?,
     })
 }
 
@@ -334,14 +347,67 @@ impl Db {
         Ok(())
     }
 
-    pub fn record_fetch(&self, id: i64, title: Option<&str>, error: Option<&str>) -> Result<()> {
+    /// Record a successful fetch (including 304 Not Modified): clears errors
+    /// and backoff, stores the validators, and replaces a placeholder title
+    /// (the URL) with the feed's own `title`.
+    pub fn record_success(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE feeds SET last_fetched = ?2, last_error = ?3, \
-             title = CASE WHEN ?4 IS NOT NULL AND title = url THEN ?4 ELSE title END \
+            "UPDATE feeds SET last_fetched = ?2, last_error = NULL, failures = 0, \
+               next_fetch_after = NULL, gone = 0, etag = ?3, last_modified = ?4, \
+               title = CASE WHEN ?5 IS NOT NULL AND title = url THEN ?5 ELSE title END \
              WHERE id = ?1",
-            params![id, ts(&Utc::now()), error, title],
+            params![id, ts(&Utc::now()), etag, last_modified, title],
         )?;
         Ok(())
+    }
+
+    /// A 304: like a success, but the validators and title are unchanged.
+    pub fn record_not_modified(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET last_fetched = ?2, last_error = NULL, failures = 0, \
+               next_fetch_after = NULL, gone = 0 WHERE id = ?1",
+            params![id, ts(&Utc::now())],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed fetch: count it and don't auto-refresh before
+    /// `retry_at`.
+    pub fn record_failure(&self, id: i64, error: &str, retry_at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET last_fetched = ?2, last_error = ?3, failures = failures + 1, \
+               next_fetch_after = ?4 WHERE id = ?1",
+            params![id, ts(&Utc::now()), error, ts(&retry_at)],
+        )?;
+        Ok(())
+    }
+
+    /// The server says the feed is gone: stop auto-refreshing it.
+    pub fn mark_gone(&self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET last_fetched = ?2, last_error = ?3, gone = 1 WHERE id = ?1",
+            params![id, ts(&Utc::now()), error],
+        )?;
+        Ok(())
+    }
+
+    /// Point a feed at the URL it permanently moved to. Returns false (and
+    /// changes nothing) if another feed already has that URL.
+    pub fn move_feed(&self, id: i64, url: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE feeds SET url = ?2, \
+               title = CASE WHEN title = url THEN ?2 ELSE title END, \
+               etag = NULL, last_modified = NULL \
+             WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM feeds WHERE url = ?2)",
+            params![id, url],
+        )?;
+        Ok(n > 0)
     }
 
     // ---- entries ---------------------------------------------------------
@@ -938,17 +1004,75 @@ mod tests {
     }
 
     #[test]
-    fn record_fetch_sets_title_only_when_placeholder() {
+    fn fetch_bookkeeping() {
         let db = Db::open_in_memory().unwrap();
         let a = db.add_feed("u1", "").unwrap();
         let b = db.add_feed("u2", "Mine").unwrap();
-        db.record_fetch(a.id, Some("Real"), None).unwrap();
-        db.record_fetch(b.id, Some("Real"), Some("boom")).unwrap();
-        assert_eq!(db.feed(a.id).unwrap().unwrap().title, "Real");
-        let b = db.feed(b.id).unwrap().unwrap();
-        assert_eq!(b.title, "Mine");
-        assert_eq!(b.last_error.as_deref(), Some("boom"));
-        assert!(b.last_fetched.is_some());
+        db.record_success(a.id, Some("Real"), Some("\"v1\""), Some("lm"))
+            .unwrap();
+        db.record_success(b.id, Some("Real"), None, None).unwrap();
+        let a = db.feed(a.id).unwrap().unwrap();
+        assert_eq!(a.title, "Real", "placeholder title replaced");
+        assert_eq!(
+            (a.etag.as_deref(), a.last_modified.as_deref()),
+            (Some("\"v1\""), Some("lm"))
+        );
+        assert_eq!(
+            db.feed(b.id).unwrap().unwrap().title,
+            "Mine",
+            "user title kept"
+        );
+
+        let later = Utc::now() + TimeDelta::minutes(10);
+        db.record_failure(a.id, "boom", later).unwrap();
+        db.record_failure(a.id, "boom again", later).unwrap();
+        let f = db.feed(a.id).unwrap().unwrap();
+        assert_eq!(
+            (f.failures, f.last_error.as_deref()),
+            (2, Some("boom again"))
+        );
+        assert!(f.next_fetch_after.is_some());
+        assert_eq!(
+            f.etag.as_deref(),
+            Some("\"v1\""),
+            "validators survive failures"
+        );
+
+        db.record_not_modified(a.id).unwrap();
+        let f = db.feed(a.id).unwrap().unwrap();
+        assert_eq!(
+            (f.failures, f.last_error, f.next_fetch_after),
+            (0, None, None)
+        );
+
+        db.mark_gone(a.id, "gone").unwrap();
+        assert!(db.feed(a.id).unwrap().unwrap().gone);
+        db.record_success(a.id, None, None, None).unwrap();
+        assert!(
+            !db.feed(a.id).unwrap().unwrap().gone,
+            "a success revives it"
+        );
+    }
+
+    #[test]
+    fn moving_a_feed() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("http://old/rss", "").unwrap();
+        let b = db.add_feed("http://taken/rss", "B").unwrap();
+        db.record_success(a.id, None, Some("e"), None).unwrap();
+        assert!(db.move_feed(a.id, "https://new/rss").unwrap());
+        let a = db.feed(a.id).unwrap().unwrap();
+        assert_eq!(a.url, "https://new/rss");
+        assert_eq!(
+            a.title, "https://new/rss",
+            "placeholder title follows the URL"
+        );
+        assert_eq!(a.etag, None, "validators belong to the old URL");
+        assert!(
+            !db.move_feed(a.id, &b.url).unwrap(),
+            "URL already subscribed"
+        );
+        assert_eq!(db.feed(a.id).unwrap().unwrap().url, "https://new/rss");
     }
 
     #[test]

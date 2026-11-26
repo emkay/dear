@@ -363,7 +363,11 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                 FeedRow::Feed(s) => {
                     spans.extend(counts(s.unread, s.total));
                     let indent = if s.feed.folder.is_some() { "    " } else { "" };
-                    spans.push(Span::raw(format!("{indent}{}", s.feed.title)));
+                    spans.push(Span::raw(indent));
+                    if s.feed.gone {
+                        spans.push(Span::styled("✗ ", Style::new().red()));
+                    }
+                    spans.push(Span::raw(s.feed.title.clone()));
                     if let Some(err) = &s.feed.last_error {
                         spans.push(Span::styled(format!("  ⚠ {err}"), Style::new().red()));
                     }
@@ -586,8 +590,14 @@ mod tests {
         assert!(screen(&mut app).contains("No feeds yet"));
 
         let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
-        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes(), TEST_URL))
-            .unwrap();
+        app.apply_fetch(
+            &feed,
+            Ok(crate::feed::Response::ok(
+                &feed.url,
+                parse(SAMPLE_RSS.as_bytes(), TEST_URL).unwrap(),
+            )),
+        )
+        .unwrap();
         let s = screen(&mut app);
         assert!(s.contains("First post"), "{s}");
         assert!(s.contains("Sample Feed"));

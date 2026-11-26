@@ -215,14 +215,7 @@ mod tests {
     fn custom_plugin() {
         let mut r = Registry::default();
         r.register(Box::new(Upper));
-        let feed = Feed {
-            id: 1,
-            url: String::new(),
-            title: String::new(),
-            folder: None,
-            last_fetched: None,
-            last_error: None,
-        };
+        let feed = Feed::default();
         let mut entries = vec![NewEntry {
             title: "hi".into(),
             ..Default::default()
