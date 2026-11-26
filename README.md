@@ -27,6 +27,8 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `o`                     | open link in browser          |
+| `/`                     | filter the current list       |
+| `s`                     | search all entries            |
 | `?`                     | help                          |
 | `q`                     | back, or quit at top level    |
 

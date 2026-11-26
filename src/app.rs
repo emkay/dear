@@ -24,6 +24,8 @@ pub enum View {
     Entries { feed_id: i64 },
     /// A single entry.
     Reader { entry_id: i64 },
+    /// Entries from all feeds matching a search.
+    Search { query: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -45,8 +47,15 @@ pub struct FeedForm {
 pub enum Mode {
     Normal,
     Form(FeedForm),
-    ConfirmDelete { feed_id: i64, title: String },
+    ConfirmDelete {
+        feed_id: i64,
+        title: String,
+    },
     Help,
+    /// Editing `App::filter`; the list narrows as you type.
+    Filter,
+    /// Typing a query for a search across all entries.
+    Search(String),
 }
 
 /// Keyboard actions, decoupled from the physical keys.
@@ -75,7 +84,28 @@ pub enum Action {
     ToggleRead,
     MarkAllRead,
     OpenLink,
+    Filter,
+    Search,
     Help,
+}
+
+/// Apply a line-editing key (typing, Backspace, Ctrl-U) to `s`.
+fn edit_line(s: &mut String, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Backspace => {
+            s.pop();
+        }
+        KeyCode::Char('u') if ctrl => s.clear(),
+        KeyCode::Char(c) if !ctrl => s.push(c),
+        _ => {}
+    }
+}
+
+/// Case-insensitive substring match against any of `fields`.
+/// `query` must already be lowercase.
+fn matches(query: &str, fields: &[&str]) -> bool {
+    fields.iter().any(|f| f.to_lowercase().contains(query))
 }
 
 /// Vim-style bindings; arrow keys and friends work too.
@@ -109,6 +139,8 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('m') => Action::ToggleRead,
         KeyCode::Char('M') => Action::MarkAllRead,
         KeyCode::Char('o') => Action::OpenLink,
+        KeyCode::Char('/') => Action::Filter,
+        KeyCode::Char('s') => Action::Search,
         KeyCode::Char('?') => Action::Help,
         _ => return None,
     })
@@ -128,6 +160,9 @@ pub struct App {
     pub stack: Vec<View>,
     pub mode: Mode,
     pub selected: usize,
+    /// Narrows the current list; empty means no filter. Cleared when moving
+    /// to a different list, kept while reading.
+    pub filter: String,
     pub feeds: Vec<FeedSummary>,
     pub entries: Vec<Entry>,
     pub stats: Stats,
@@ -155,6 +190,7 @@ impl App {
             stack: vec![View::Dashboard],
             mode: Mode::Normal,
             selected: 0,
+            filter: String::new(),
             feeds: Vec::new(),
             entries: Vec::new(),
             stats: Stats::default(),
@@ -179,14 +215,16 @@ impl App {
     fn selected_id(&self) -> Option<i64> {
         match self.view() {
             View::Feeds => self.feeds.get(self.selected).map(|s| s.feed.id),
-            View::Dashboard | View::Entries { .. } => self.entries.get(self.selected).map(|e| e.id),
+            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
+                self.entries.get(self.selected).map(|e| e.id)
+            }
             View::Reader { .. } => None,
         }
     }
 
     fn list_len(&self) -> usize {
         match self.view() {
-            View::Dashboard | View::Entries { .. } => self.entries.len(),
+            View::Dashboard | View::Entries { .. } | View::Search { .. } => self.entries.len(),
             View::Feeds => self.feeds.len(),
             // The reader steps through the list it was opened from.
             View::Reader { .. } => self.entries.len(),
@@ -209,11 +247,26 @@ impl App {
             View::Dashboard => self.entries = self.db.unread_entries()?,
             View::Feeds => {}
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
+            View::Search { query } => self.entries = self.db.search_entries(&query)?,
             View::Reader { entry_id } => {
                 self.reader = self.db.entry(entry_id)?.map(|entry| Reader {
                     text: self.render_entry(&entry),
                     entry,
                 });
+            }
+        }
+        let q = self.filter.to_lowercase();
+        if !q.is_empty() {
+            match self.view() {
+                View::Feeds => self
+                    .feeds
+                    .retain(|s| matches(&q, &[&s.feed.title, &s.feed.url])),
+                // The reader keeps the (already filtered) list it came from.
+                View::Reader { .. } => {}
+                _ => self.entries.retain(|e| {
+                    let author = e.author.as_deref().unwrap_or_default();
+                    matches(&q, &[&e.title, &e.feed_title, author])
+                }),
             }
         }
         let found = select.and_then(|id| match self.view() {
@@ -239,7 +292,9 @@ impl App {
     pub fn current_entry(&self) -> Option<&Entry> {
         match self.view() {
             View::Reader { .. } => self.reader.as_ref().map(|r| &r.entry),
-            View::Dashboard | View::Entries { .. } => self.entries.get(self.selected),
+            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
+                self.entries.get(self.selected)
+            }
             View::Feeds => None,
         }
     }
@@ -250,12 +305,17 @@ impl App {
         let id = match self.view() {
             View::Feeds => return self.feeds.get(self.selected).map(|s| s.feed.clone()),
             View::Entries { feed_id } => *feed_id,
-            View::Dashboard | View::Reader { .. } => self.current_entry()?.feed_id,
+            View::Dashboard | View::Reader { .. } | View::Search { .. } => {
+                self.current_entry()?.feed_id
+            }
         };
         self.db.feed(id).ok().flatten()
     }
 
     fn push(&mut self, view: View) -> Result<()> {
+        if !matches!(view, View::Reader { .. }) {
+            self.filter.clear();
+        }
         self.stack.push(view);
         self.scroll = 0;
         self.load(None)
@@ -266,8 +326,14 @@ impl App {
             // Put the cursor back on the item we came from.
             let came_from = match self.stack.pop() {
                 Some(View::Reader { entry_id }) => Some(entry_id),
-                Some(View::Entries { feed_id }) => Some(feed_id),
-                _ => None,
+                Some(View::Entries { feed_id }) => {
+                    self.filter.clear();
+                    Some(feed_id)
+                }
+                _ => {
+                    self.filter.clear();
+                    None
+                }
             };
             self.reader = None;
             self.load(came_from)?;
@@ -278,6 +344,7 @@ impl App {
     fn switch_root(&mut self, view: View) -> Result<()> {
         self.stack = vec![view];
         self.selected = 0;
+        self.filter.clear();
         self.reader = None;
         self.load(None)
     }
@@ -313,12 +380,40 @@ impl App {
                 }
             }
             Mode::Form(form) => self.form_key(key, form)?,
+            Mode::Filter => {
+                match key.code {
+                    KeyCode::Esc => self.filter.clear(),
+                    KeyCode::Enter => {}
+                    _ => {
+                        edit_line(&mut self.filter, key);
+                        self.mode = Mode::Filter;
+                    }
+                }
+                self.reload()?;
+            }
+            Mode::Search(mut query) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let query = query.trim().to_string();
+                    if !query.is_empty() {
+                        // A new search replaces the current results.
+                        if matches!(self.view(), View::Search { .. }) {
+                            self.stack.pop();
+                        }
+                        self.selected = 0;
+                        self.push(View::Search { query })?;
+                    }
+                }
+                _ => {
+                    edit_line(&mut query, key);
+                    self.mode = Mode::Search(query);
+                }
+            },
         }
         Ok(())
     }
 
     fn form_key(&mut self, key: KeyEvent, mut form: FeedForm) -> Result<()> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let field = match form.focus {
             Field::Url => &mut form.url,
             Field::Title => &mut form.title,
@@ -339,12 +434,7 @@ impl App {
                     Field::Title => Field::Url,
                 }
             }
-            KeyCode::Backspace => {
-                field.pop();
-            }
-            KeyCode::Char('u') if ctrl => field.clear(),
-            KeyCode::Char(c) if !ctrl => field.push(c),
-            _ => {}
+            _ => edit_line(field, key),
         }
         self.mode = Mode::Form(form);
         Ok(())
@@ -376,6 +466,10 @@ impl App {
                 } else {
                     self.should_quit = true;
                 }
+            }
+            Action::Back if !in_reader && !self.filter.is_empty() => {
+                self.filter.clear();
+                self.reload()?;
             }
             Action::Back => self.pop()?,
             Action::Up if in_reader => self.scroll = self.scroll.saturating_sub(1),
@@ -456,6 +550,11 @@ impl App {
                 Some(link) => self.open_request = Some(link),
                 None => self.status = Some("entry has no link".into()),
             },
+            // Filtering or searching from the reader would lose its place
+            // in the list it is stepping through.
+            Action::Filter | Action::Search if in_reader => {}
+            Action::Filter => self.mode = Mode::Filter,
+            Action::Search => self.mode = Mode::Search(String::new()),
             Action::Help => self.mode = Mode::Help,
         }
         Ok(())
@@ -470,7 +569,7 @@ impl App {
                     self.push(View::Entries { feed_id })?;
                 }
             }
-            View::Dashboard | View::Entries { .. } => {
+            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
                 // `selected` keeps pointing into the list while reading, so
                 // next/previous can step through it.
                 if let Some(e) = self.entries.get(self.selected) {
@@ -736,6 +835,88 @@ mod tests {
         assert_eq!(app.selected, 1);
         app.handle_key(key('K'));
         assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn filter_narrows_live() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('/'));
+        type_str(&mut app, "FIRST");
+        assert_eq!(app.mode, Mode::Filter);
+        assert_eq!(app.entries.len(), 1, "narrows while typing");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.entries.len(), 1, "Enter keeps the filter");
+
+        app.handle_key(key('h'));
+        assert_eq!(app.filter, "");
+        assert_eq!(app.entries.len(), 2, "back clears the filter first");
+
+        app.handle_key(key('/'));
+        type_str(&mut app, "zzz");
+        assert!(app.entries.is_empty());
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!((app.filter.as_str(), app.entries.len()), ("", 2));
+    }
+
+    #[test]
+    fn filter_applies_to_reader_and_clears_on_switch() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('/'));
+        type_str(&mut app, "second");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(key('l'));
+        app.handle_key(key('J'));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("last entry"),
+            "only filtered entries"
+        );
+        app.handle_key(key('/'));
+        assert_eq!(app.mode, Mode::Normal, "no filtering from the reader");
+        app.handle_key(key('h'));
+        assert_eq!(app.filter, "second", "kept when returning from the reader");
+
+        app.handle_key(key('2'));
+        assert_eq!(app.filter, "");
+        app.handle_key(key('/'));
+        type_str(&mut app, "example.com");
+        assert_eq!(app.feeds.len(), 1, "feeds match by URL");
+        type_str(&mut app, "x");
+        assert!(app.feeds.is_empty());
+    }
+
+    #[test]
+    fn search_all_entries() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('M'));
+        assert!(app.entries.is_empty(), "everything read");
+
+        app.handle_key(key('s'));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.view(), &View::Dashboard, "empty query does nothing");
+
+        app.handle_key(key('s'));
+        type_str(&mut app, "world");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let View::Search { query } = app.view() else {
+            panic!("expected search view");
+        };
+        assert_eq!(query, "world");
+        assert_eq!(app.entries.len(), 1, "matches content of read entries");
+        assert_eq!(app.entries[0].title, "First post");
+
+        app.handle_key(key('s'));
+        type_str(&mut app, "post");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.stack.len(), 2, "new search replaces the old one");
+
+        app.handle_key(key('l'));
+        assert!(matches!(app.view(), View::Reader { .. }));
+        app.handle_key(key('h'));
+        app.handle_key(key('h'));
+        assert_eq!(app.view(), &View::Dashboard);
     }
 
     #[test]

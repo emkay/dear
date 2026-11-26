@@ -38,11 +38,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_entries(frame, app, body, &title, false);
         }
         View::Reader { .. } => draw_reader(frame, app, body),
+        View::Search { query } => {
+            draw_entries(frame, app, body, &format!("Search \"{query}\""), true);
+        }
     }
     draw_footer(frame, app, footer);
 
     match &app.mode {
-        Mode::Normal => {}
+        Mode::Normal | Mode::Filter | Mode::Search(_) => {}
         Mode::Help => draw_help(frame),
         Mode::ConfirmDelete { title, .. } => {
             let area = centered(frame.area(), 50, 5);
@@ -127,12 +130,26 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let text = match &app.status {
-        Some(s) => Line::from(s.clone()).yellow(),
-        None => Line::from(match app.view() {
-            View::Dashboard => "j/k move  l open  m toggle read  r refresh  R refresh all  ? help",
-            View::Feeds => "j/k move  l open  a add  e edit  d delete  r refresh  ? help",
-            View::Entries { .. } => "j/k move  l open  h back  m toggle read  M mark all  ? help",
+    let prompt = |label: &str, text: &str| {
+        Line::from(vec![
+            Span::styled(label.to_string(), Style::new().yellow().bold()),
+            Span::raw(format!("{text}█")),
+            Span::styled("   Enter: done  Esc: cancel", Style::new().dim()),
+        ])
+    };
+    let text = match (&app.mode, &app.status) {
+        (Mode::Filter, _) => prompt("/", &app.filter),
+        (Mode::Search(q), _) => prompt("search: ", q),
+        (_, Some(s)) => Line::from(s.clone()).yellow(),
+        (_, None) => Line::from(match app.view() {
+            View::Dashboard => {
+                "j/k move  l open  m toggle read  / filter  s search  R refresh all  ? help"
+            }
+            View::Feeds => "j/k move  l open  a add  e edit  d delete  / filter  ? help",
+            View::Entries { .. } => {
+                "j/k move  l open  h back  m toggle read  M mark all  / filter  ? help"
+            }
+            View::Search { .. } => "j/k move  l open  h back  / filter  s new search  ? help",
             View::Reader { .. } => {
                 "j/k scroll  J/K next/prev  h back  o open link  m toggle read  ? help"
             }
@@ -163,10 +180,23 @@ fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
     ListItem::new(Line::from(spans))
 }
 
+/// Title for a list block, showing the active filter if any.
+fn list_title(app: &App, name: &str, count: usize) -> String {
+    if app.filter.is_empty() {
+        format!(" {name} ({count}) ")
+    } else {
+        format!(" {name} ({count}) /{} ", app.filter)
+    }
+}
+
 fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed: bool) {
-    let block = Block::bordered().title(format!(" {title} ({}) ", app.entries.len()));
+    let block = Block::bordered().title(list_title(app, title, app.entries.len()));
     if app.entries.is_empty() {
-        let msg = if app.feeds.is_empty() {
+        let msg = if !app.filter.is_empty() {
+            "No entries match the filter. Esc clears it."
+        } else if matches!(app.view(), View::Search { .. }) {
+            "No results."
+        } else if app.feeds.is_empty() {
             "No feeds yet. Press 2 then a to add one."
         } else {
             "Nothing unread. Press R to refresh."
@@ -188,14 +218,14 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
 }
 
 fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(format!(" Feeds ({}) ", app.feeds.len()));
+    let block = Block::bordered().title(list_title(app, "Feeds", app.feeds.len()));
     if app.feeds.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No feeds yet. Press a to add one.")
-                .dim()
-                .block(block),
-            area,
-        );
+        let msg = if app.filter.is_empty() {
+            "No feeds yet. Press a to add one."
+        } else {
+            "No feeds match the filter. Esc clears it."
+        };
+        frame.render_widget(Paragraph::new(msg).dim().block(block), area);
         return;
     }
     let items: Vec<_> = app
@@ -290,6 +320,8 @@ fn draw_help(frame: &mut Frame) {
         ("m", "toggle read"),
         ("M", "mark feed read"),
         ("o", "open link in browser"),
+        ("/", "filter this list"),
+        ("s", "search all entries"),
         ("q", "back / quit"),
     ];
     let lines: Vec<Line> = HELP
@@ -377,6 +409,15 @@ mod tests {
         app.perform(crate::app::Action::GoFeeds).unwrap();
         let s = screen(&mut app);
         assert!(s.contains("Feeds (1)"), "{s}");
+
+        app.perform(crate::app::Action::Filter).unwrap();
+        app.filter = "nomatch".into();
+        app.reload().unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("/nomatch"), "{s}");
+        assert!(s.contains("No feeds match"), "{s}");
+        app.mode = Mode::Normal;
+        app.filter.clear();
 
         app.perform(crate::app::Action::Add).unwrap();
         assert!(screen(&mut app).contains("Add feed"));

@@ -277,6 +277,21 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Entries from any feed whose title or content contains `query`
+    /// (ASCII case-insensitive), newest first, at most 500.
+    pub fn search_entries(&self, query: &str) -> Result<Vec<Entry>> {
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.title LIKE ?1 ESCAPE '\\' OR e.content LIKE ?1 ESCAPE '\\' \
+             ORDER BY e.published DESC, e.id DESC LIMIT 500"
+        ))?;
+        let rows = stmt.query_map([format!("%{escaped}%")], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_read(&self, entry_id: i64, read: bool) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE entries SET read = ?2 WHERE id = ?1 AND read != ?2",
@@ -416,6 +431,32 @@ mod tests {
         // marking unread does not reduce the lifetime counter
         db.set_read(unread[0].id, false).unwrap();
         assert_eq!(db.stats().unwrap().lifetime_read, 3);
+    }
+
+    #[test]
+    fn search_matches_title_and_content() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let mut a = entry("a");
+        a.title = "Rust 2026".into();
+        let mut b = entry("b");
+        b.content = "<p>about 100% of cases_x</p>".into();
+        db.insert_entries(f.id, &[a, b, entry("c")]).unwrap();
+        let titles = |q: &str| -> Vec<String> {
+            db.search_entries(q)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.guid)
+                .collect()
+        };
+        assert_eq!(titles("rust"), vec!["a"], "case-insensitive title");
+        assert_eq!(titles("100%"), vec!["b"], "content, % is literal");
+        assert_eq!(titles("s_x"), vec!["b"], "_ is literal");
+        assert!(titles("0_%").is_empty());
+        // read entries are included
+        let a_id = db.search_entries("rust").unwrap()[0].id;
+        db.set_read(a_id, true).unwrap();
+        assert_eq!(titles("rust"), vec!["a"]);
     }
 
     #[test]
