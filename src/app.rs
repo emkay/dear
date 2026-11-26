@@ -618,6 +618,14 @@ impl App {
             Action::Top if in_reader => self.scroll = 0,
             Action::Bottom if in_reader => self.scroll = u16::MAX,
             Action::NextEntry if in_reader => self.step_reader(true)?,
+            Action::NextUnread if in_reader => {
+                let next = self.next_unread();
+                self.read_at(next, "no more unread")?;
+            }
+            Action::NextUnread => match self.next_unread() {
+                Some(i) => self.selected = i,
+                None => self.status = Some("no more unread".into()),
+            },
             Action::PrevEntry if in_reader => self.step_reader(false)?,
             Action::Up | Action::PrevEntry => self.selected = self.selected.saturating_sub(1),
             Action::Down | Action::NextEntry => {
@@ -692,7 +700,7 @@ impl App {
             Action::RefreshAll => self.refresh_queue.extend(self.db.feeds()?),
             Action::ToggleRead => {
                 if let Some(&Entry { id, read, .. }) = self.current_entry() {
-                    self.db.set_read(id, !read)?;
+                    self.mark_read(id, !read)?;
                     self.reload()?;
                     if !in_reader {
                         self.perform(Action::Down)?;
@@ -816,7 +824,7 @@ impl App {
                 // next/previous can step through it.
                 if let Some(e) = self.entries.get(self.selected) {
                     let entry_id = e.id;
-                    self.db.set_read(entry_id, true)?;
+                    self.mark_read(entry_id, true)?;
                     self.push(View::Reader { entry_id })?;
                 }
             }
@@ -833,15 +841,47 @@ impl App {
         } else {
             self.selected.checked_sub(1)
         };
-        let Some((i, entry_id)) = target.and_then(|i| self.entries.get(i).map(|e| (i, e.id)))
-        else {
-            self.status = Some(if forward { "last entry" } else { "first entry" }.into());
+        let target = target.filter(|&i| i < self.entries.len());
+        self.read_at(target, if forward { "last entry" } else { "first entry" })
+    }
+
+    /// Show the entry at `index` of the list in the reader, marking it read,
+    /// or show `none` in the status line if there is no such entry.
+    fn read_at(&mut self, index: Option<usize>, none: &str) -> Result<()> {
+        let Some(i) = index else {
+            self.status = Some(none.into());
             return Ok(());
         };
+        let entry_id = self.entries[i].id;
         self.selected = i;
-        self.db.set_read(entry_id, true)?;
+        self.mark_read(entry_id, true)?;
         self.stack.pop();
         self.push(View::Reader { entry_id })
+    }
+
+    /// Set an entry's read state in the database and in `entries`, which
+    /// isn't reloaded while the reader steps through it.
+    fn mark_read(&mut self, entry_id: i64, read: bool) -> Result<()> {
+        self.db.set_read(entry_id, read)?;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == entry_id) {
+            e.read = read;
+            e.archived &= read;
+        }
+        Ok(())
+    }
+
+    /// The next row after the cursor with something unread: an unread entry,
+    /// or in the feed list a feed or folder with unread entries.
+    fn next_unread(&self) -> Option<usize> {
+        let after = self.selected + 1;
+        match self.view() {
+            View::Feeds => self.rows.iter().skip(after).position(|r| match r {
+                FeedRow::Folder { unread, .. } => *unread > 0,
+                FeedRow::Feed(s) => s.unread > 0,
+            }),
+            _ => self.entries.iter().skip(after).position(|e| !e.read),
+        }
+        .map(|i| i + after)
     }
 
     /// Queue feeds whose last fetch is older than the configured refresh
@@ -1140,6 +1180,70 @@ mod tests {
         assert!(app.entries.is_empty());
         app.handle_key(key('X'));
         assert_eq!(app.mode, Mode::Normal, "nothing left to archive");
+    }
+
+    /// Dashboard with First post (unread), C (read), Second post (unread).
+    fn app_with_read_in_middle() -> App {
+        let (mut app, feed) = app_with_feed();
+        let c = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><guid>c</guid><title>C</title></item></channel></rss>";
+        app.apply_fetch(&feed, parse(c.as_bytes())).unwrap();
+        let c_id = app.entries.iter().find(|e| e.title == "C").unwrap().id;
+        app.db.set_read(c_id, true).unwrap();
+        app.reload().unwrap();
+        let titles: Vec<_> = app.entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, vec!["First post", "C", "Second post"]);
+        app
+    }
+
+    #[test]
+    fn next_unread_in_reader() {
+        let mut app = app_with_read_in_middle();
+        let title = |app: &App| app.reader.as_ref().unwrap().entry.title.clone();
+        app.handle_key(key('l'));
+        app.handle_key(key('N'));
+        assert_eq!(title(&app), "Second post", "skips the read entry");
+        assert!(app.reader.as_ref().unwrap().entry.read);
+        app.handle_key(key('N'));
+        assert_eq!(app.status.as_deref(), Some("no more unread"));
+        assert_eq!(title(&app), "Second post");
+
+        // Entries read during this reader session count as read.
+        app.handle_key(key('g'));
+        app.handle_key(key('K'));
+        app.handle_key(key('K'));
+        assert_eq!(title(&app), "First post");
+        app.handle_key(key('N'));
+        assert_eq!(app.status.as_deref(), Some("no more unread"));
+
+        // Marking one unread again makes it a target.
+        app.handle_key(key('J'));
+        app.handle_key(key('J'));
+        app.handle_key(key('m'));
+        app.handle_key(key('K'));
+        app.handle_key(key('K'));
+        app.handle_key(key('N'));
+        assert_eq!(title(&app), "Second post");
+    }
+
+    #[test]
+    fn next_unread_in_lists() {
+        let mut app = app_with_read_in_middle();
+        app.handle_key(key('N'));
+        assert_eq!(app.entries[app.selected].title, "Second post");
+        app.handle_key(key('N'));
+        assert_eq!(app.status.as_deref(), Some("no more unread"));
+        assert_eq!(app.entries[app.selected].title, "Second post");
+
+        // In the feed list it jumps to feeds / folders with unread entries.
+        let empty = app
+            .db
+            .add_feed("https://empty.example/rss", "AAA empty")
+            .unwrap();
+        app.handle_key(key('2'));
+        assert!(matches!(&app.rows[0], FeedRow::Feed(s) if s.feed.id == empty.id));
+        app.handle_key(key('N'));
+        assert!(matches!(&app.rows[app.selected], FeedRow::Feed(s) if s.unread > 0));
     }
 
     #[test]

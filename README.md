@@ -22,6 +22,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `Ctrl-d`/`Ctrl-u`, PgDn/PgUp | page                     |
 | `l`, `→`, `Enter`       | open                          |
 | `J`/`K`, `n`/`p`        | next / previous entry         |
+| `N`                     | next unread entry (or feed)   |
 | `h`, `←`, `Esc`         | back                          |
 | `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
 | `a` / `e` / `d`         | add / edit / delete feed      |

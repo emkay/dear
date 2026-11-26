@@ -32,6 +32,9 @@ pub enum Action {
     /// Next / previous entry from the reader; plain down / up in lists.
     NextEntry,
     PrevEntry,
+    /// Next unread entry (from the reader or a list), or next feed / folder
+    /// with unread entries in the feed list.
+    NextUnread,
     Back,
     Quit,
     NextTab,
@@ -60,7 +63,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order shown in documentation.
-    pub const ALL: [Action; 31] = [
+    pub const ALL: [Action; 32] = [
         Action::Up,
         Action::Down,
         Action::Top,
@@ -70,6 +73,7 @@ impl Action {
         Action::Open,
         Action::NextEntry,
         Action::PrevEntry,
+        Action::NextUnread,
         Action::Back,
         Action::Quit,
         Action::NextTab,
@@ -107,6 +111,7 @@ impl Action {
             Open => ("open", &["l", "Right", "Enter"]),
             NextEntry => ("next-entry", &["J", "n"]),
             PrevEntry => ("prev-entry", &["K", "p"]),
+            NextUnread => ("next-unread", &["N"]),
             Back => ("back", &["h", "Left", "Esc", "Backspace"]),
             Quit => ("quit", &["q"]),
             NextTab => ("next-tab", &["Tab"]),

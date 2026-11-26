@@ -162,6 +162,7 @@ fn footer_hints(app: &App) -> String {
         View::Dashboard => &[
             (&[Down, Up], "move"),
             (&[Open], "open"),
+            (&[NextUnread], "next unread"),
             (&[ToggleArchive, ArchiveAll], "archive/all"),
             (&[ToggleRead], "toggle read"),
             (&[Filter], "filter"),
@@ -215,6 +216,7 @@ fn footer_hints(app: &App) -> String {
         View::Reader { .. } => &[
             (&[Down, Up], "scroll"),
             (&[NextEntry, PrevEntry], "next/prev"),
+            (&[NextUnread], "next unread"),
             (&[Back], "back"),
             (&[OpenLink], "open link"),
             (&[ToggleArchive], "archive"),
@@ -437,6 +439,10 @@ fn draw_help(frame: &mut Frame, app: &App) {
         (&[PageDown, PageUp], "page down / up"),
         (&[Open], "open"),
         (&[NextEntry, PrevEntry], "next / previous entry"),
+        (
+            &[NextUnread],
+            "next unread (feed list: next feed with unread)",
+        ),
         (&[Back], "back (clears a filter first)"),
         (&[NextTab], "next tab"),
         (
