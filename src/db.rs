@@ -8,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE feeds (
     id           INTEGER PRIMARY KEY,
     url          TEXT NOT NULL UNIQUE,
@@ -35,7 +36,13 @@ CREATE TABLE counters (
     name  TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
-"#];
+"#,
+    // 2: starred entries
+    r#"
+ALTER TABLE entries ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX entries_starred ON entries(starred) WHERE starred = 1;
+"#,
+];
 
 pub struct Db {
     conn: Connection,
@@ -81,11 +88,12 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
         published: parse_ts(r.get("published")?),
         content: r.get("content")?,
         read: r.get("read")?,
+        starred: r.get("starred")?,
     })
 }
 
 const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.guid, e.title, \
-     e.link, e.author, e.published, e.content, e.read \
+     e.link, e.author, e.published, e.content, e.read, e.starred \
      FROM entries e JOIN feeds f ON f.id = e.feed_id";
 
 const LIFETIME_READ: &str = "lifetime_read";
@@ -277,6 +285,22 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn starred_entries(&self) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.starred = 1 ORDER BY e.published DESC, e.id DESC"
+        ))?;
+        let rows = stmt.query_map([], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_starred(&self, entry_id: i64, starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE entries SET starred = ?2 WHERE id = ?1",
+            params![entry_id, starred],
+        )?;
+        Ok(())
+    }
+
     /// Entries from any feed whose title or content contains `query`
     /// (ASCII case-insensitive), newest first, at most 500.
     pub fn search_entries(&self, query: &str) -> Result<Vec<Entry>> {
@@ -337,18 +361,20 @@ impl Db {
     }
 
     pub fn stats(&self) -> Result<Stats> {
-        let (feeds, entries, unread): (i64, i64, i64) = self.conn.query_row(
+        let (feeds, entries, unread, starred): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM feeds), COUNT(*), \
-                    COALESCE(SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END), 0) \
+                    COALESCE(SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(starred), 0) \
              FROM entries",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         Ok(Stats {
             feeds,
             entries,
             unread,
             read: entries - unread,
+            starred,
             lifetime_read: self.counter(LIFETIME_READ)?,
         })
     }
@@ -457,6 +483,50 @@ mod tests {
         let a_id = db.search_entries("rust").unwrap()[0].id;
         db.set_read(a_id, true).unwrap();
         assert_eq!(titles("rust"), vec!["a"]);
+    }
+
+    #[test]
+    fn starring() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(f.id, &[entry("1"), entry("2")]).unwrap();
+        let id = db.unread_entries().unwrap()[0].id;
+        db.set_starred(id, true).unwrap();
+        let starred = db.starred_entries().unwrap();
+        assert_eq!(starred.len(), 1);
+        assert!(starred[0].starred);
+        assert_eq!(db.stats().unwrap().starred, 1);
+        // starring is independent of read state
+        db.mark_feed_read(f.id).unwrap();
+        assert_eq!(db.starred_entries().unwrap().len(), 1);
+        db.set_starred(id, false).unwrap();
+        assert!(db.starred_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO feeds (url, title, created_at) VALUES ('u', 't', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (feed_id, guid, title, content, fetched_at) \
+             VALUES (1, 'g', 'old', '', '')",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let e = &db.unread_entries().unwrap()[0];
+        assert_eq!((e.title.as_str(), e.starred), ("old", false));
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
     }
 
     #[test]

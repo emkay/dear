@@ -27,6 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match app.view().clone() {
         View::Dashboard => draw_entries(frame, app, body, "Unread", true),
+        View::Starred => draw_entries(frame, app, body, "Starred", true),
         View::Feeds => draw_feeds(frame, app, body),
         View::Entries { feed_id } => {
             let title = app
@@ -108,11 +109,13 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let s = app.stats;
     let selected = match app.stack[0] {
         View::Dashboard => 0,
-        _ => 1,
+        View::Feeds => 1,
+        _ => 2,
     };
     let tabs = Tabs::new(vec![
         format!("1 Dashboard ({})", s.unread),
         format!("2 Feeds ({})", s.feeds),
+        format!("3 Starred ({})", s.starred),
     ])
     .select(selected)
     .highlight_style(Style::new().bold().reversed());
@@ -150,6 +153,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 "j/k move  l open  h back  m toggle read  M mark all  / filter  ? help"
             }
             View::Search { .. } => "j/k move  l open  h back  / filter  s new search  ? help",
+            View::Starred => "j/k move  l open  f unstar  / filter  s search  ? help",
             View::Reader { .. } => {
                 "j/k scroll  J/K next/prev  h back  o open link  m toggle read  ? help"
             }
@@ -165,8 +169,10 @@ fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
         .map(|d| d.format(&app.config.ui.date_format).to_string())
         .unwrap_or_default();
     let marker = if e.read { "  " } else { "● " };
+    let star = if e.starred { "★ " } else { "  " };
     let mut spans = vec![
         Span::styled(marker, Style::new().cyan()),
+        Span::styled(star, Style::new().yellow()),
         Span::styled(format!("{date:<16} "), Style::new().dim()),
     ];
     if show_feed {
@@ -196,6 +202,8 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
             "No entries match the filter. Esc clears it."
         } else if matches!(app.view(), View::Search { .. }) {
             "No results."
+        } else if matches!(app.view(), View::Starred) {
+            "Nothing starred yet. Press f on an entry to star it."
         } else if app.feeds.is_empty() {
             "No feeds yet. Press 2 then a to add one."
         } else {
@@ -256,10 +264,14 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let entry = &reader.entry;
-    let mut meta = vec![Span::styled(
+    let mut meta = Vec::new();
+    if entry.starred {
+        meta.push(Span::styled("★ ", Style::new().yellow()));
+    }
+    meta.push(Span::styled(
         entry.feed_title.clone(),
         Style::new().magenta(),
-    )];
+    ));
     if let Some(a) = &entry.author {
         meta.push(Span::raw(format!(" · {a}")));
     }
@@ -312,12 +324,13 @@ fn draw_help(frame: &mut Frame) {
         ("l / → / Enter", "open"),
         ("J / K, n / p", "next / previous entry"),
         ("h / ← / Esc", "back"),
-        ("Tab, 1, 2", "dashboard / feeds"),
+        ("Tab, 1, 2, 3", "dashboard / feeds / starred"),
         ("a", "add feed"),
         ("e", "edit feed"),
         ("d", "delete feed"),
         ("r / R", "refresh feed / all"),
         ("m", "toggle read"),
+        ("f", "star / unstar entry"),
         ("M", "mark feed read"),
         ("o", "open link in browser"),
         ("/", "filter this list"),

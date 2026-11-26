@@ -132,6 +132,7 @@ fn main() -> Result<()> {
             println!("entries:       {}", s.entries);
             println!("unread:        {}", s.unread);
             println!("read:          {}", s.read);
+            println!("starred:       {}", s.starred);
             println!("lifetime read: {}", s.lifetime_read);
         }
         Some(Command::Paths) => {

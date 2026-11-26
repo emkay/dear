@@ -22,10 +22,11 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `l`, `→`, `Enter`       | open                          |
 | `J`/`K`, `n`/`p`        | next / previous entry         |
 | `h`, `←`, `Esc`         | back                          |
-| `Tab`, `1`, `2`         | dashboard / feeds             |
+| `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
 | `a` / `e` / `d`         | add / edit / delete feed      |
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
+| `f`                     | star / unstar entry           |
 | `o`                     | open link in browser          |
 | `/`                     | filter the current list       |
 | `s`                     | search all entries            |

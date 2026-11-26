@@ -191,6 +191,7 @@ mod tests {
             published: None,
             content: String::new(),
             read: false,
+            starred: false,
         };
         let mut body = "word ".repeat(500);
         ReadingTime.on_render_entry(&entry, &mut body);

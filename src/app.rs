@@ -20,6 +20,8 @@ pub enum View {
     Dashboard,
     /// List of subscribed feeds.
     Feeds,
+    /// Starred entries from all feeds.
+    Starred,
     /// Entries of one feed.
     Entries { feed_id: i64 },
     /// A single entry.
@@ -76,12 +78,14 @@ pub enum Action {
     NextTab,
     GoDashboard,
     GoFeeds,
+    GoStarred,
     Add,
     Edit,
     Delete,
     Refresh,
     RefreshAll,
     ToggleRead,
+    ToggleStar,
     MarkAllRead,
     OpenLink,
     Filter,
@@ -131,12 +135,14 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Tab => Action::NextTab,
         KeyCode::Char('1') => Action::GoDashboard,
         KeyCode::Char('2') => Action::GoFeeds,
+        KeyCode::Char('3') => Action::GoStarred,
         KeyCode::Char('a') => Action::Add,
         KeyCode::Char('e') => Action::Edit,
         KeyCode::Char('d') => Action::Delete,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('R') => Action::RefreshAll,
         KeyCode::Char('m') => Action::ToggleRead,
+        KeyCode::Char('f') => Action::ToggleStar,
         KeyCode::Char('M') => Action::MarkAllRead,
         KeyCode::Char('o') => Action::OpenLink,
         KeyCode::Char('/') => Action::Filter,
@@ -215,7 +221,7 @@ impl App {
     fn selected_id(&self) -> Option<i64> {
         match self.view() {
             View::Feeds => self.feeds.get(self.selected).map(|s| s.feed.id),
-            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
+            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
                 self.entries.get(self.selected).map(|e| e.id)
             }
             View::Reader { .. } => None,
@@ -224,7 +230,9 @@ impl App {
 
     fn list_len(&self) -> usize {
         match self.view() {
-            View::Dashboard | View::Entries { .. } | View::Search { .. } => self.entries.len(),
+            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
+                self.entries.len()
+            }
             View::Feeds => self.feeds.len(),
             // The reader steps through the list it was opened from.
             View::Reader { .. } => self.entries.len(),
@@ -245,6 +253,7 @@ impl App {
         self.feeds = self.db.feed_summaries()?;
         match self.view().clone() {
             View::Dashboard => self.entries = self.db.unread_entries()?,
+            View::Starred => self.entries = self.db.starred_entries()?,
             View::Feeds => {}
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
             View::Search { query } => self.entries = self.db.search_entries(&query)?,
@@ -292,7 +301,7 @@ impl App {
     pub fn current_entry(&self) -> Option<&Entry> {
         match self.view() {
             View::Reader { .. } => self.reader.as_ref().map(|r| &r.entry),
-            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
+            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
                 self.entries.get(self.selected)
             }
             View::Feeds => None,
@@ -305,7 +314,7 @@ impl App {
         let id = match self.view() {
             View::Feeds => return self.feeds.get(self.selected).map(|s| s.feed.clone()),
             View::Entries { feed_id } => *feed_id,
-            View::Dashboard | View::Reader { .. } | View::Search { .. } => {
+            View::Dashboard | View::Starred | View::Reader { .. } | View::Search { .. } => {
                 self.current_entry()?.feed_id
             }
         };
@@ -495,10 +504,12 @@ impl App {
             Action::Open => self.open()?,
             Action::NextTab => match self.stack[0] {
                 View::Dashboard => self.switch_root(View::Feeds)?,
+                View::Feeds => self.switch_root(View::Starred)?,
                 _ => self.switch_root(View::Dashboard)?,
             },
             Action::GoDashboard => self.switch_root(View::Dashboard)?,
             Action::GoFeeds => self.switch_root(View::Feeds)?,
+            Action::GoStarred => self.switch_root(View::Starred)?,
             Action::Add => {
                 self.mode = Mode::Form(FeedForm {
                     editing: None,
@@ -539,6 +550,12 @@ impl App {
                     }
                 }
             }
+            Action::ToggleStar => {
+                if let Some(&Entry { id, starred, .. }) = self.current_entry() {
+                    self.db.set_starred(id, !starred)?;
+                    self.reload()?;
+                }
+            }
             Action::MarkAllRead => {
                 if let Some(feed) = self.current_feed() {
                     let n = self.db.mark_feed_read(feed.id)?;
@@ -569,7 +586,7 @@ impl App {
                     self.push(View::Entries { feed_id })?;
                 }
             }
-            View::Dashboard | View::Entries { .. } | View::Search { .. } => {
+            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
                 // `selected` keeps pointing into the list while reading, so
                 // next/previous can step through it.
                 if let Some(e) = self.entries.get(self.selected) {
@@ -917,6 +934,41 @@ mod tests {
         app.handle_key(key('h'));
         app.handle_key(key('h'));
         assert_eq!(app.view(), &View::Dashboard);
+    }
+
+    #[test]
+    fn starring_entries() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('f'));
+        assert!(app.entries[0].starred, "star from a list");
+        let starred_id = app.entries[0].id;
+
+        app.handle_key(key('j'));
+        app.handle_key(key('l'));
+        app.handle_key(key('f'));
+        assert!(
+            app.reader.as_ref().unwrap().entry.starred,
+            "star from the reader"
+        );
+        app.handle_key(key('h'));
+        assert_eq!(app.stats.starred, 2);
+
+        app.handle_key(key('3'));
+        assert_eq!(app.view(), &View::Starred);
+        assert_eq!(app.entries.len(), 2, "starred view includes read entries");
+
+        // Unstarring from the starred view drops it and keeps the cursor sane.
+        app.handle_key(key('G'));
+        app.handle_key(key('f'));
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[app.selected].id, starred_id);
+
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(
+            app.view(),
+            &View::Dashboard,
+            "Tab cycles back to the dashboard"
+        );
     }
 
     #[test]

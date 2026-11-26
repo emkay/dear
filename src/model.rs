@@ -32,6 +32,7 @@ pub struct Entry {
     /// HTML (or plain text) body.
     pub content: String,
     pub read: bool,
+    pub starred: bool,
 }
 
 /// An entry as parsed from a feed, before it has been stored.
@@ -52,6 +53,7 @@ pub struct Stats {
     pub entries: i64,
     pub unread: i64,
     pub read: i64,
+    pub starred: i64,
     /// Lifetime number of times an entry was marked read (never decreases).
     pub lifetime_read: i64,
 }
