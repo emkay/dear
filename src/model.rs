@@ -1,0 +1,57 @@
+//! Plain data types shared between the database, fetcher, plugins and UI.
+
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feed {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub last_fetched: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+/// A feed plus its read/unread counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedSummary {
+    pub feed: Feed,
+    pub unread: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub guid: String,
+    pub title: String,
+    pub link: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<DateTime<Utc>>,
+    /// HTML (or plain text) body.
+    pub content: String,
+    pub read: bool,
+}
+
+/// An entry as parsed from a feed, before it has been stored.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewEntry {
+    pub guid: String,
+    pub title: String,
+    pub link: Option<String>,
+    pub author: Option<String>,
+    pub published: Option<DateTime<Utc>>,
+    pub content: String,
+}
+
+/// Aggregate counts across all feeds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub feeds: i64,
+    pub entries: i64,
+    pub unread: i64,
+    pub read: i64,
+    /// Lifetime number of times an entry was marked read (never decreases).
+    pub lifetime_read: i64,
+}

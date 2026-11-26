@@ -1,0 +1,16 @@
+# Copy to the path printed by `dear paths` (e.g. ~/Library/Application Support/dear/config.toml
+# on macOS, ~/.config/dear/config.toml on Linux). Every key is optional.
+
+# database = "/path/to/dear.db"
+
+[general]
+refresh_on_start = true
+timeout_secs = 20
+
+[ui]
+date_format = "%Y-%m-%d %H:%M"
+reader_width = 100
+
+[plugins]
+# Run in order. See `dear plugins` for the list.
+enabled = ["strip-tracking", "reading-time"]

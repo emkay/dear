@@ -1,0 +1,451 @@
+//! SQLite persistence.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats};
+
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE feeds (
+    id           INTEGER PRIMARY KEY,
+    url          TEXT NOT NULL UNIQUE,
+    title        TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    last_fetched TEXT,
+    last_error   TEXT
+);
+CREATE TABLE entries (
+    id         INTEGER PRIMARY KEY,
+    feed_id    INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    link       TEXT,
+    author     TEXT,
+    published  TEXT,
+    content    TEXT NOT NULL,
+    read       INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL,
+    UNIQUE (feed_id, guid)
+);
+CREATE INDEX entries_unread ON entries(read, published);
+CREATE TABLE counters (
+    name  TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+"#];
+
+pub struct Db {
+    conn: Connection,
+}
+
+/// Feeds without a title use their URL, which `record_fetch` later replaces
+/// with the feed's own title.
+fn title_or_url<'a>(title: &'a str, url: &'a str) -> &'a str {
+    match title.trim() {
+        "" => url,
+        t => t,
+    }
+}
+
+fn ts(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339()
+}
+
+fn parse_ts(s: Option<String>) -> Option<DateTime<Utc>> {
+    s.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn feed_from_row(r: &Row<'_>) -> rusqlite::Result<Feed> {
+    Ok(Feed {
+        id: r.get("id")?,
+        url: r.get("url")?,
+        title: r.get("title")?,
+        last_fetched: parse_ts(r.get("last_fetched")?),
+        last_error: r.get("last_error")?,
+    })
+}
+
+fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        id: r.get("id")?,
+        feed_id: r.get("feed_id")?,
+        feed_title: r.get("feed_title")?,
+        guid: r.get("guid")?,
+        title: r.get("title")?,
+        link: r.get("link")?,
+        author: r.get("author")?,
+        published: parse_ts(r.get("published")?),
+        content: r.get("content")?,
+        read: r.get("read")?,
+    })
+}
+
+const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.guid, e.title, \
+     e.link, e.author, e.published, e.content, e.read \
+     FROM entries e JOIN feeds f ON f.id = e.feed_id";
+
+const LIFETIME_READ: &str = "lifetime_read";
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let mut db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = usize::try_from(version).unwrap_or(usize::MAX);
+        if version > MIGRATIONS.len() {
+            bail!("database schema version {version} is newer than this build supports");
+        }
+        let tx = self.conn.transaction()?;
+        for sql in &MIGRATIONS[version..] {
+            tx.execute_batch(sql)?;
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- feeds -----------------------------------------------------------
+
+    pub fn add_feed(&self, url: &str, title: &str) -> Result<Feed> {
+        let url = url.trim();
+        if url.is_empty() {
+            bail!("feed URL cannot be empty");
+        }
+        let title = if title.trim().is_empty() {
+            url
+        } else {
+            title.trim()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO feeds (url, title, created_at) VALUES (?1, ?2, ?3)",
+                params![url, title_or_url(title, url), ts(&Utc::now())],
+            )
+            .with_context(|| format!("adding feed {url}"))?;
+        let id = self.conn.last_insert_rowid();
+        self.feed(id)?.context("feed vanished after insert")
+    }
+
+    pub fn update_feed(&self, id: i64, url: &str, title: &str) -> Result<()> {
+        let url = url.trim();
+        if url.is_empty() {
+            bail!("feed URL cannot be empty");
+        }
+        let n = self.conn.execute(
+            "UPDATE feeds SET url = ?2, title = ?3 WHERE id = ?1",
+            params![id, url, title_or_url(title, url)],
+        )?;
+        if n == 0 {
+            bail!("no feed with id {id}");
+        }
+        Ok(())
+    }
+
+    pub fn delete_feed(&self, id: i64) -> Result<()> {
+        let n = self.conn.execute("DELETE FROM feeds WHERE id = ?1", [id])?;
+        if n == 0 {
+            bail!("no feed with id {id}");
+        }
+        Ok(())
+    }
+
+    pub fn feed(&self, id: i64) -> Result<Option<Feed>> {
+        Ok(self
+            .conn
+            .query_row("SELECT * FROM feeds WHERE id = ?1", [id], feed_from_row)
+            .optional()?)
+    }
+
+    pub fn feeds(&self) -> Result<Vec<Feed>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM feeds ORDER BY title COLLATE NOCASE")?;
+        let rows = stmt.query_map([], feed_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn feed_summaries(&self) -> Result<Vec<FeedSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.*, \
+               COALESCE(SUM(CASE WHEN e.read = 0 THEN 1 ELSE 0 END), 0) AS unread, \
+               COUNT(e.id) AS total \
+             FROM feeds f LEFT JOIN entries e ON e.feed_id = f.id \
+             GROUP BY f.id ORDER BY f.title COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FeedSummary {
+                feed: feed_from_row(r)?,
+                unread: r.get("unread")?,
+                total: r.get("total")?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_fetch(&self, id: i64, title: Option<&str>, error: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET last_fetched = ?2, last_error = ?3, \
+             title = CASE WHEN ?4 IS NOT NULL AND title = url THEN ?4 ELSE title END \
+             WHERE id = ?1",
+            params![id, ts(&Utc::now()), error, title],
+        )?;
+        Ok(())
+    }
+
+    // ---- entries ---------------------------------------------------------
+
+    /// Insert entries not already stored (matched by guid) and return how
+    /// many were new. Existing entries, including their read state, are left
+    /// untouched.
+    pub fn insert_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO entries \
+                   (feed_id, guid, title, link, author, published, content, fetched_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT (feed_id, guid) DO NOTHING",
+            )?;
+            let now = ts(&Utc::now());
+            for e in entries {
+                inserted += stmt.execute(params![
+                    feed_id,
+                    e.guid,
+                    e.title,
+                    e.link,
+                    e.author,
+                    e.published.as_ref().map(ts),
+                    e.content,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{ENTRY_SELECT} WHERE e.id = ?1"),
+                [id],
+                entry_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn entries_for_feed(&self, feed_id: i64) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.feed_id = ?1 ORDER BY e.published DESC, e.id DESC"
+        ))?;
+        let rows = stmt.query_map([feed_id], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn unread_entries(&self) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.read = 0 ORDER BY e.published DESC, e.id DESC"
+        ))?;
+        let rows = stmt.query_map([], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_read(&self, entry_id: i64, read: bool) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE entries SET read = ?2 WHERE id = ?1 AND read != ?2",
+            params![entry_id, read],
+        )?;
+        if read && n > 0 {
+            self.bump_counter(LIFETIME_READ, 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_feed_read(&self, feed_id: i64) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE entries SET read = 1 WHERE feed_id = ?1 AND read = 0",
+            [feed_id],
+        )?;
+        self.bump_counter(LIFETIME_READ, n as i64)?;
+        Ok(n)
+    }
+
+    // ---- counters / stats ------------------------------------------------
+
+    fn bump_counter(&self, name: &str, by: i64) -> Result<()> {
+        if by == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
+            params![name, by],
+        )?;
+        Ok(())
+    }
+
+    fn counter(&self, name: &str) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM counters WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let (feeds, entries, unread): (i64, i64, i64) = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM feeds), COUNT(*), \
+                    COALESCE(SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END), 0) \
+             FROM entries",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(Stats {
+            feeds,
+            entries,
+            unread,
+            read: entries - unread,
+            lifetime_read: self.counter(LIFETIME_READ)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(guid: &str) -> NewEntry {
+        NewEntry {
+            guid: guid.into(),
+            title: format!("title {guid}"),
+            content: "<p>hi</p>".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn feed_crud() {
+        let db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("https://a.example/rss", "").unwrap();
+        assert_eq!(f.title, "https://a.example/rss");
+        db.update_feed(f.id, "https://b.example/rss", " ").unwrap();
+        assert_eq!(
+            db.feed(f.id).unwrap().unwrap().title,
+            "https://b.example/rss"
+        );
+        db.update_feed(f.id, "https://b.example/rss", "B").unwrap();
+        let f2 = db.feed(f.id).unwrap().unwrap();
+        assert_eq!(
+            (f2.url.as_str(), f2.title.as_str()),
+            ("https://b.example/rss", "B")
+        );
+        assert!(db.add_feed("https://b.example/rss", "dup").is_err());
+        db.delete_feed(f.id).unwrap();
+        assert!(db.feeds().unwrap().is_empty());
+        assert!(db.delete_feed(f.id).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_url() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.add_feed("  ", "x").is_err());
+    }
+
+    #[test]
+    fn upsert_and_counts() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        assert_eq!(
+            db.insert_entries(f.id, &[entry("1"), entry("2")]).unwrap(),
+            2
+        );
+        assert_eq!(
+            db.insert_entries(f.id, &[entry("2"), entry("3")]).unwrap(),
+            1
+        );
+
+        let unread = db.unread_entries().unwrap();
+        assert_eq!(unread.len(), 3);
+        db.set_read(unread[0].id, true).unwrap();
+        db.set_read(unread[0].id, true).unwrap(); // idempotent
+
+        // re-fetching a read entry keeps it read
+        db.insert_entries(f.id, &[entry(&unread[0].guid)]).unwrap();
+        assert!(db.entry(unread[0].id).unwrap().unwrap().read);
+
+        let s = db.stats().unwrap();
+        assert_eq!((s.feeds, s.entries, s.unread, s.read), (1, 3, 2, 1));
+        assert_eq!(s.lifetime_read, 1);
+
+        let sums = db.feed_summaries().unwrap();
+        assert_eq!((sums[0].unread, sums[0].total), (2, 3));
+
+        assert_eq!(db.mark_feed_read(f.id).unwrap(), 2);
+        let s = db.stats().unwrap();
+        assert_eq!((s.unread, s.lifetime_read), (0, 3));
+
+        // marking unread does not reduce the lifetime counter
+        db.set_read(unread[0].id, false).unwrap();
+        assert_eq!(db.stats().unwrap().lifetime_read, 3);
+    }
+
+    #[test]
+    fn delete_cascades() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(f.id, &[entry("1")]).unwrap();
+        db.delete_feed(f.id).unwrap();
+        assert_eq!(db.stats().unwrap().entries, 0);
+    }
+
+    #[test]
+    fn record_fetch_sets_title_only_when_placeholder() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("u1", "").unwrap();
+        let b = db.add_feed("u2", "Mine").unwrap();
+        db.record_fetch(a.id, Some("Real"), None).unwrap();
+        db.record_fetch(b.id, Some("Real"), Some("boom")).unwrap();
+        assert_eq!(db.feed(a.id).unwrap().unwrap().title, "Real");
+        let b = db.feed(b.id).unwrap().unwrap();
+        assert_eq!(b.title, "Mine");
+        assert_eq!(b.last_error.as_deref(), Some("boom"));
+        assert!(b.last_fetched.is_some());
+    }
+
+    #[test]
+    fn reopen_file_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/dear.db");
+        Db::open(&path).unwrap().add_feed("u", "t").unwrap();
+        assert_eq!(Db::open(&path).unwrap().feeds().unwrap().len(), 1);
+    }
+}

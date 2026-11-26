@@ -1,0 +1,144 @@
+//! TOML configuration.
+//!
+//! Default location is `$XDG_CONFIG_HOME/dear/config.toml` (or the platform
+//! equivalent). Every field is optional so an empty or missing file is valid.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Path to the SQLite database. Defaults to the platform data dir.
+    pub database: Option<PathBuf>,
+    pub general: General,
+    pub ui: Ui,
+    pub plugins: Plugins,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    /// Refresh every feed when the TUI starts.
+    pub refresh_on_start: bool,
+    /// HTTP timeout in seconds when fetching feeds.
+    pub timeout_secs: u64,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            refresh_on_start: false,
+            timeout_secs: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ui {
+    /// `strftime` format used for entry dates.
+    pub date_format: String,
+    /// Maximum width of rendered entry text.
+    pub reader_width: u16,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            date_format: "%Y-%m-%d %H:%M".into(),
+            reader_width: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Plugins {
+    /// Names of plugins to enable, in the order they run.
+    pub enabled: Vec<String>,
+}
+
+fn project_dirs() -> Option<ProjectDirs> {
+    ProjectDirs::from("", "", "dear")
+}
+
+impl Config {
+    pub fn default_path() -> Option<PathBuf> {
+        project_dirs().map(|d| d.config_dir().join("config.toml"))
+    }
+
+    /// Load from `path`, or the default path. A missing file yields defaults.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = match path {
+            Some(p) => p.to_path_buf(),
+            None => match Self::default_path() {
+                Some(p) => p,
+                None => return Ok(Self::default()),
+            },
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(s) => Self::parse(&s).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(toml::from_str(s)?)
+    }
+
+    pub fn database_path(&self) -> Result<PathBuf> {
+        if let Some(p) = &self.database {
+            return Ok(p.clone());
+        }
+        let dirs = project_dirs().context("could not determine data directory")?;
+        Ok(dirs.data_dir().join("dear.db"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_default() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn parses_full() {
+        let c = Config::parse(
+            r#"
+            database = "/tmp/x.db"
+            [general]
+            refresh_on_start = true
+            [ui]
+            reader_width = 80
+            [plugins]
+            enabled = ["reading-time"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.database, Some(PathBuf::from("/tmp/x.db")));
+        assert!(c.general.refresh_on_start);
+        assert_eq!(c.general.timeout_secs, 20);
+        assert_eq!(c.ui.reader_width, 80);
+        assert_eq!(c.plugins.enabled, vec!["reading-time"]);
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(Config::parse("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn missing_file_is_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::load(Some(&dir.path().join("nope.toml"))).unwrap();
+        assert_eq!(c, Config::default());
+    }
+}

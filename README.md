@@ -1,0 +1,67 @@
+# dear
+
+A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by SQLite.
+
+## Usage
+
+```sh
+cargo run                                  # start the TUI
+cargo run -- add https://blog.rust-lang.org/feed.xml
+cargo run -- list | refresh | stats | plugins | paths | remove <id>
+```
+
+### Keys
+
+| Key                     | Action                        |
+| ----------------------- | ----------------------------- |
+| `j`/`k`, `↓`/`↑`        | move / scroll                 |
+| `g`/`G`, `Home`/`End`   | top / bottom                  |
+| `Ctrl-d`/`Ctrl-u`, PgDn/PgUp | page                     |
+| `l`, `→`, `Enter`       | open                          |
+| `h`, `←`, `Esc`         | back                          |
+| `Tab`, `1`, `2`         | dashboard / feeds             |
+| `a` / `e` / `d`         | add / edit / delete feed      |
+| `r` / `R`               | refresh feed / all feeds      |
+| `m` / `M`               | toggle read / mark feed read  |
+| `o`                     | open link in browser          |
+| `?`                     | help                          |
+| `q`                     | back, or quit at top level    |
+
+## Configuration
+
+TOML; see [`config.example.toml`](config.example.toml). `dear paths` prints where
+dear looks for it.
+
+## Plugins
+
+Plugins implement `dear::plugin::Plugin`. Every hook has a no-op default:
+
+```rust
+pub trait Plugin: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str { "" }
+    fn on_entries_fetched(&self, feed: &Feed, entries: &mut Vec<NewEntry>) {}
+    fn on_render_entry(&self, entry: &Entry, body: &mut String) {}
+}
+```
+
+To add one, implement the trait in `src/plugin.rs` (or a new module), add it to
+`plugin::builtin()`, and enable it by name under `[plugins] enabled`.
+
+## Development
+
+```sh
+cargo nextest run
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+```
+
+## Layout
+
+- `config.rs` – TOML config
+- `db.rs` – SQLite schema (versioned migrations via `user_version`) and queries
+- `feed.rs` – HTTP fetch + `feed-rs` parsing (`Fetcher` trait for testing)
+- `refresh.rs` – background fetching; DB writes stay on the main thread
+- `plugin.rs` – plugin trait, registry, built-in plugins
+- `app.rs` – state and key handling (terminal-independent, unit tested)
+- `ui.rs` – rendering; `tui.rs` – event loop
