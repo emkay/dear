@@ -3,6 +3,7 @@
 //! Default location is `$XDG_CONFIG_HOME/dear/config.toml` (or the platform
 //! equivalent). Every field is optional so an empty or missing file is valid.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -17,6 +18,9 @@ pub struct Config {
     pub general: General,
     pub ui: Ui,
     pub plugins: Plugins,
+    /// Key bindings per action, replacing that action's defaults. See
+    /// `crate::keys` for names and syntax.
+    pub keys: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -124,6 +128,8 @@ mod tests {
             reader_width = 80
             [plugins]
             enabled = ["reading-time"]
+            [keys]
+            down = ["j", "Ctrl-n"]
             "#,
         )
         .unwrap();
@@ -133,6 +139,7 @@ mod tests {
         assert_eq!(c.general.refresh_interval_mins, 30);
         assert_eq!(c.ui.reader_width, 80);
         assert_eq!(c.plugins.enabled, vec!["reading-time"]);
+        assert_eq!(c.keys["down"], vec!["j", "Ctrl-n"]);
     }
 
     #[test]

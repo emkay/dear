@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
-use crate::app::{App, FeedRow, Field, Mode, View};
+use crate::app::{Action, App, FeedRow, Field, Mode, View};
 use crate::model::Entry;
 
 const HIGHLIGHT: Style = Style::new()
@@ -48,7 +48,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match &app.mode {
         Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameFolder { .. } => {}
-        Mode::Help => draw_help(frame),
+        Mode::Help => draw_help(frame, app),
         Mode::ConfirmDelete { title, .. } => {
             let area = centered(frame.area(), 50, 5);
             frame.render_widget(Clear, area);
@@ -152,28 +152,84 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         (Mode::Search(q), _) => prompt("search: ", q),
         (Mode::RenameFolder { name, .. }, _) => prompt("rename folder (empty removes): ", name),
         (_, Some(s)) => Line::from(s.clone()).yellow(),
-        (_, None) => Line::from(match app.view() {
-            View::Dashboard => {
-                "j/k move  l open  m toggle read  / filter  s search  R refresh all  ? help"
-            }
-            View::Feeds => {
-                "j/k move  l open  a add  e edit  d delete  z fold  Z fold all  / filter  ? help"
-            }
-            View::Entries { .. } => {
-                "j/k move  l open  h back  m toggle read  M mark all  / filter  ? help"
-            }
-            View::Search { .. } => "j/k move  l open  h back  / filter  s new search  ? help",
-            View::Starred => "j/k move  l open  f unstar  / filter  s search  ? help",
-            View::Folder { .. } => {
-                "j/k move  l open  h back  m toggle read  M mark folder read  ? help"
-            }
-            View::Reader { .. } => {
-                "j/k scroll  J/K next/prev  h back  o open link  m toggle read  ? help"
-            }
-        })
-        .dim(),
+        (_, None) => Line::from(footer_hints(app)).dim(),
     };
     frame.render_widget(Paragraph::new(text), area);
+}
+
+/// "j/k move  l open ..." for the current view, using the configured keys.
+fn footer_hints(app: &App) -> String {
+    use Action::*;
+    let items: &[(&[Action], &str)] = match app.view() {
+        View::Dashboard => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[ToggleRead], "toggle read"),
+            (&[Filter], "filter"),
+            (&[Search], "search"),
+            (&[RefreshAll], "refresh all"),
+            (&[Help], "help"),
+        ],
+        View::Feeds => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[Add], "add"),
+            (&[Edit], "edit"),
+            (&[Delete], "delete"),
+            (&[ToggleFold, ToggleFoldAll], "fold/all"),
+            (&[Filter], "filter"),
+            (&[Help], "help"),
+        ],
+        View::Entries { .. } => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[Back], "back"),
+            (&[ToggleRead], "toggle read"),
+            (&[MarkAllRead], "mark all"),
+            (&[Filter], "filter"),
+            (&[Help], "help"),
+        ],
+        View::Folder { .. } => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[Back], "back"),
+            (&[ToggleRead], "toggle read"),
+            (&[MarkAllRead], "mark folder read"),
+            (&[Help], "help"),
+        ],
+        View::Search { .. } => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[Back], "back"),
+            (&[Filter], "filter"),
+            (&[Search], "new search"),
+            (&[Help], "help"),
+        ],
+        View::Starred => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[ToggleStar], "unstar"),
+            (&[Filter], "filter"),
+            (&[Search], "search"),
+            (&[Help], "help"),
+        ],
+        View::Reader { .. } => &[
+            (&[Down, Up], "scroll"),
+            (&[NextEntry, PrevEntry], "next/prev"),
+            (&[Back], "back"),
+            (&[OpenLink], "open link"),
+            (&[ToggleRead], "toggle read"),
+            (&[Help], "help"),
+        ],
+    };
+    items
+        .iter()
+        .filter_map(|(actions, label)| {
+            let keys: Vec<_> = actions.iter().filter_map(|a| app.keymap.hint(*a)).collect();
+            (!keys.is_empty()).then(|| format!("{} {label}", keys.join("/")))
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
@@ -212,15 +268,27 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
     let block = Block::bordered().title(list_title(app, title, app.entries.len()));
     if app.entries.is_empty() {
         let msg = if !app.filter.is_empty() {
-            "No entries match the filter. Esc clears it."
+            format!(
+                "No entries match the filter. {} clears it.",
+                app.key_hint(Action::Back)
+            )
         } else if matches!(app.view(), View::Search { .. }) {
-            "No results."
+            "No results.".to_string()
         } else if matches!(app.view(), View::Starred) {
-            "Nothing starred yet. Press f on an entry to star it."
+            format!(
+                "Nothing starred yet. Press {} on an entry to star it.",
+                app.key_hint(Action::ToggleStar)
+            )
         } else if app.feeds.is_empty() {
-            "No feeds yet. Press 2 then a to add one."
+            format!(
+                "No feeds yet. Press {} to add one.",
+                app.key_hint(Action::Add)
+            )
         } else {
-            "Nothing unread. Press R to refresh."
+            format!(
+                "Nothing unread. Press {} to refresh.",
+                app.key_hint(Action::RefreshAll)
+            )
         };
         frame.render_widget(Paragraph::new(msg).dim().block(block), area);
         return;
@@ -242,9 +310,15 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(list_title(app, "Feeds", app.feeds.len()));
     if app.rows.is_empty() {
         let msg = if app.filter.is_empty() {
-            "No feeds yet. Press a to add one."
+            format!(
+                "No feeds yet. Press {} to add one.",
+                app.key_hint(Action::Add)
+            )
         } else {
-            "No feeds match the filter. Esc clears it."
+            format!(
+                "No feeds match the filter. {} clears it.",
+                app.key_hint(Action::Back)
+            )
         };
         frame.render_widget(Paragraph::new(msg).dim().block(block), area);
         return;
@@ -350,39 +424,74 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame) {
-    const HELP: &[(&str, &str)] = &[
-        ("j / ↓", "down / scroll"),
-        ("k / ↑", "up / scroll"),
-        ("g / G", "top / bottom"),
-        ("Ctrl-d / Ctrl-u", "page down / up"),
-        ("l / → / Enter", "open"),
-        ("J / K, n / p", "next / previous entry"),
-        ("h / ← / Esc", "back"),
-        ("Tab, 1, 2, 3", "dashboard / feeds / starred"),
-        ("a", "add feed"),
-        ("e", "edit feed / rename folder"),
-        ("z / Z", "collapse / expand folder / all"),
-        ("d", "delete feed"),
-        ("r / R", "refresh feed / all"),
-        ("m", "toggle read"),
-        ("f", "star / unstar entry"),
-        ("M", "mark feed read"),
-        ("o", "open link in browser"),
-        ("/", "filter this list"),
-        ("s", "search all entries"),
-        ("q", "back / quit"),
+fn draw_help(frame: &mut Frame, app: &App) {
+    use Action::*;
+    const HELP: &[(&[Action], &str)] = &[
+        (&[Down], "down / scroll"),
+        (&[Up], "up / scroll"),
+        (&[Top, Bottom], "top / bottom"),
+        (&[PageDown, PageUp], "page down / up"),
+        (&[Open], "open"),
+        (&[NextEntry, PrevEntry], "next / previous entry"),
+        (&[Back], "back (clears a filter first)"),
+        (&[NextTab], "next tab"),
+        (
+            &[GoDashboard, GoFeeds, GoStarred],
+            "dashboard / feeds / starred",
+        ),
+        (&[Add], "add feed"),
+        (&[Edit], "edit feed / rename folder"),
+        (&[Delete], "delete feed"),
+        (
+            &[ToggleFold, ToggleFoldAll],
+            "collapse / expand folder / all",
+        ),
+        (&[Refresh, RefreshAll], "refresh / refresh all"),
+        (&[ToggleRead], "toggle read"),
+        (&[MarkAllRead], "mark feed / folder read"),
+        (&[ToggleStar], "star / unstar entry"),
+        (&[OpenLink], "open link in browser"),
+        (&[Filter], "filter this list"),
+        (&[Search], "search all entries"),
+        (&[Quit], "back / quit"),
+        (&[Help], "this help"),
     ];
-    let lines: Vec<Line> = HELP
+    // One action: all its keys ("j, Down"). Several: first key of each ("g / G").
+    let keys = |actions: &[Action]| -> String {
+        if let [only] = actions {
+            let all: Vec<_> = app
+                .keymap
+                .keys(*only)
+                .iter()
+                .map(|k| k.to_string())
+                .collect();
+            all.join(", ")
+        } else {
+            let first: Vec<_> = actions
+                .iter()
+                .map(|a| app.keymap.hint(*a).unwrap_or_else(|| "-".into()))
+                .collect();
+            first.join(" / ")
+        }
+    };
+    let rows: Vec<(String, &str)> = HELP.iter().map(|(a, desc)| (keys(a), *desc)).collect();
+    let key_width = rows
         .iter()
-        .map(|(k, v)| {
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|(k, desc)| {
+            let k = if k.is_empty() { "(unbound)" } else { k };
             Line::from(vec![
-                Span::styled(format!("{k:>16}  "), Style::new().yellow()),
-                Span::raw(*v),
+                Span::styled(format!(" {k:>key_width$}  "), Style::new().yellow()),
+                Span::raw(*desc),
             ])
         })
         .collect();
-    let area = centered(frame.area(), 50, HELP.len() as u16 + 2);
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 3;
+    let area = centered(frame.area(), width.max(40), HELP.len() as u16 + 2);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Keys (any key to close) ")),
@@ -412,7 +521,11 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn screen(app: &mut App) -> String {
-        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        screen_sized(app, 20)
+    }
+
+    fn screen_sized(app: &mut App, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(100, height)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
         let buf = term.backend().buffer();
         let mut out = String::new();
@@ -423,6 +536,25 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn hints_follow_configured_keys() {
+        let mut config = Config::default();
+        config.keys.insert("down".into(), vec!["x".into()]);
+        config.keys.insert("help".into(), vec!["F1".into()]);
+        config.keys.insert("search".into(), vec![]);
+        let db = Db::open_in_memory().unwrap();
+        let mut app = App::new(db, Registry::default(), config).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("x/k move"), "{s}");
+        assert!(s.contains("F1 help"), "{s}");
+        assert!(!s.contains("search"), "unbound actions are left out: {s}");
+
+        app.perform(crate::app::Action::Help).unwrap();
+        let s = screen_sized(&mut app, 30);
+        assert!(s.contains("x  down / scroll"), "{s}");
+        assert!(s.contains("(unbound)  search all entries"), "{s}");
     }
 
     #[test]

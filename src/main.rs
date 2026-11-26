@@ -50,6 +50,8 @@ enum Command {
     Stats,
     /// List available plugins
     Plugins,
+    /// List actions and their keys, including overrides from the config
+    Keys,
     /// Print config and database paths
     Paths,
 }
@@ -70,6 +72,15 @@ fn main() -> Result<()> {
                 p.name(),
                 p.description()
             );
+        }
+        return Ok(());
+    }
+
+    if let Some(Command::Keys) = cli.command {
+        let keymap = dear::keys::Keymap::new(&config.keys).context("invalid [keys] in config")?;
+        for action in dear::keys::Action::ALL {
+            let keys: Vec<_> = keymap.keys(action).iter().map(|k| k.to_string()).collect();
+            println!("{:<16} {}", action.name(), keys.join(", "));
         }
         return Ok(());
     }
@@ -146,7 +157,7 @@ fn main() -> Result<()> {
             }
             println!("database: {}", db_path.display());
         }
-        Some(Command::Plugins) => unreachable!(),
+        Some(Command::Plugins | Command::Keys) => unreachable!(),
     }
     Ok(())
 }

@@ -3,13 +3,15 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::feed::ParsedFeed;
+pub use crate::keys::Action;
+use crate::keys::Keymap;
 use crate::model::{Entry, Feed, FeedSummary, Stats};
 use crate::plugin::Registry;
 use crate::refresh;
@@ -132,42 +134,6 @@ pub enum Mode {
     },
 }
 
-/// Keyboard actions, decoupled from the physical keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Up,
-    Down,
-    Top,
-    Bottom,
-    PageUp,
-    PageDown,
-    Open,
-    /// Next / previous entry from the reader; plain down / up in lists.
-    NextEntry,
-    PrevEntry,
-    Back,
-    Quit,
-    NextTab,
-    GoDashboard,
-    GoFeeds,
-    GoStarred,
-    Add,
-    Edit,
-    Delete,
-    Refresh,
-    RefreshAll,
-    ToggleRead,
-    ToggleStar,
-    /// Collapse / expand the folder under the cursor, or every folder.
-    ToggleFold,
-    ToggleFoldAll,
-    MarkAllRead,
-    OpenLink,
-    Filter,
-    Search,
-    Help,
-}
-
 /// Apply a line-editing key (typing, Backspace, Ctrl-U) to `s`.
 fn edit_line(s: &mut String, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -187,48 +153,6 @@ fn matches(query: &str, fields: &[&str]) -> bool {
     fields.iter().any(|f| f.to_lowercase().contains(query))
 }
 
-/// Vim-style bindings; arrow keys and friends work too.
-pub fn action_for(key: KeyEvent) -> Option<Action> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    Some(match key.code {
-        KeyCode::Char('c') if ctrl => Action::Quit,
-        KeyCode::Char('d') if ctrl => Action::PageDown,
-        KeyCode::Char('u') if ctrl => Action::PageUp,
-        KeyCode::Char('f') if ctrl => Action::PageDown,
-        KeyCode::Char('b') if ctrl => Action::PageUp,
-        KeyCode::Char('j') | KeyCode::Down => Action::Down,
-        KeyCode::Char('k') | KeyCode::Up => Action::Up,
-        KeyCode::Char('g') | KeyCode::Home => Action::Top,
-        KeyCode::Char('G') | KeyCode::End => Action::Bottom,
-        KeyCode::PageDown | KeyCode::Char(' ') => Action::PageDown,
-        KeyCode::PageUp => Action::PageUp,
-        KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::Open,
-        KeyCode::Char('J' | 'n') => Action::NextEntry,
-        KeyCode::Char('K' | 'p') => Action::PrevEntry,
-        KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Backspace => Action::Back,
-        KeyCode::Char('q') => Action::Quit,
-        KeyCode::Tab => Action::NextTab,
-        KeyCode::Char('1') => Action::GoDashboard,
-        KeyCode::Char('2') => Action::GoFeeds,
-        KeyCode::Char('3') => Action::GoStarred,
-        KeyCode::Char('a') => Action::Add,
-        KeyCode::Char('e') => Action::Edit,
-        KeyCode::Char('d') => Action::Delete,
-        KeyCode::Char('r') => Action::Refresh,
-        KeyCode::Char('R') => Action::RefreshAll,
-        KeyCode::Char('m') => Action::ToggleRead,
-        KeyCode::Char('f') => Action::ToggleStar,
-        KeyCode::Char('z') => Action::ToggleFold,
-        KeyCode::Char('Z') => Action::ToggleFoldAll,
-        KeyCode::Char('M') => Action::MarkAllRead,
-        KeyCode::Char('o') => Action::OpenLink,
-        KeyCode::Char('/') => Action::Filter,
-        KeyCode::Char('s') => Action::Search,
-        KeyCode::Char('?') => Action::Help,
-        _ => return None,
-    })
-}
-
 /// The entry open in the reader, with its rendered body.
 pub struct Reader {
     pub entry: Entry,
@@ -239,6 +163,7 @@ pub struct App {
     pub db: Db,
     pub plugins: Registry,
     pub config: Config,
+    pub keymap: Keymap,
     /// Navigation stack; the last element is the current view.
     pub stack: Vec<View>,
     pub mode: Mode,
@@ -268,10 +193,12 @@ pub struct App {
 
 impl App {
     pub fn new(db: Db, plugins: Registry, config: Config) -> Result<Self> {
+        let keymap = Keymap::new(&config.keys).context("invalid [keys] in config")?;
         let mut app = Self {
             db,
             plugins,
             config,
+            keymap,
             stack: vec![View::Dashboard],
             mode: Mode::Normal,
             selected: 0,
@@ -295,6 +222,13 @@ impl App {
 
     pub fn view(&self) -> &View {
         self.stack.last().expect("view stack is never empty")
+    }
+
+    /// The first key bound to `action`, for messages and hints.
+    pub fn key_hint(&self, action: Action) -> String {
+        self.keymap
+            .hint(action)
+            .unwrap_or_else(|| format!("<{} unbound>", action.name()))
     }
 
     /// Key of the selected row.
@@ -517,7 +451,7 @@ impl App {
         // should stay open.
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => {
-                if let Some(action) = action_for(key) {
+                if let Some(action) = self.keymap.action(key) {
                     self.perform(action)?;
                 }
             }
@@ -697,7 +631,10 @@ impl App {
             }
             Action::Delete => {
                 if self.selected_folder_row().is_some() {
-                    self.status = Some("to remove a folder, press e and clear its name".into());
+                    let edit = self.key_hint(Action::Edit);
+                    self.status = Some(format!(
+                        "to remove a folder, press {edit} and clear its name"
+                    ));
                 } else if let Some(feed) = self.current_feed() {
                     self.mode = Mode::ConfirmDelete {
                         feed_id: feed.id,
@@ -913,23 +850,25 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_vim_keys_match() {
-        assert_eq!(
-            action_for(key('j')),
-            action_for(KeyEvent::from(KeyCode::Down))
-        );
-        assert_eq!(
-            action_for(key('k')),
-            action_for(KeyEvent::from(KeyCode::Up))
-        );
-        assert_eq!(
-            action_for(key('l')),
-            action_for(KeyEvent::from(KeyCode::Right))
-        );
-        assert_eq!(
-            action_for(key('h')),
-            action_for(KeyEvent::from(KeyCode::Left))
-        );
+    fn configured_keys_drive_the_app() {
+        let db = Db::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.keys.insert("down".into(), vec!["x".into()]);
+        let mut app = App::new(db, Registry::default(), config).unwrap();
+        let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+            .unwrap();
+        app.handle_key(key('j'));
+        assert_eq!(app.selected, 0, "j no longer moves down");
+        app.handle_key(key('x'));
+        assert_eq!(app.selected, 1);
+
+        let mut config = Config::default();
+        config.keys.insert("down".into(), vec!["Nope-x".into()]);
+        let err = App::new(Db::open_in_memory().unwrap(), Registry::default(), config)
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("invalid [keys]"));
     }
 
     #[test]

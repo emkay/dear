@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod db;
 pub mod feed;
+pub mod keys;
 pub mod model;
 pub mod opml;
 pub mod plugin;

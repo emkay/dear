@@ -16,3 +16,12 @@ reader_width = 100
 [plugins]
 # Run in order. See `dear plugins` for the list.
 enabled = ["strip-tracking", "reading-time"]
+
+[keys]
+# Override the keys for any action; `dear keys` lists actions and current keys.
+# Listing an action replaces its defaults; [] unbinds it. Keys: single
+# characters ("G", "/"), names (Enter, Esc, Tab, Space, Up, PageDown, F1, ...),
+# and Ctrl-/Alt- prefixes ("Ctrl-n").
+# down = ["j", "Down", "Ctrl-n"]
+# up = ["k", "Up", "Ctrl-p"]
+# open-link = []

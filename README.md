@@ -7,7 +7,7 @@ A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by S
 ```sh
 cargo run                                  # start the TUI
 cargo run -- add https://blog.rust-lang.org/feed.xml --folder Rust
-cargo run -- list | refresh | stats | plugins | paths | remove <id>
+cargo run -- list | refresh | stats | plugins | keys | paths | remove <id>
 cargo run -- import subscriptions.opml     # OPML from another reader
 cargo run -- export [file.opml]            # OPML to a file, or stdout
 ```
@@ -42,6 +42,23 @@ dear looks for it.
 
 While the TUI is open, feeds not fetched for `general.refresh_interval_mins`
 (default 30) are refreshed automatically; set it to `0` to turn this off.
+
+### Custom keys
+
+Every key above can be changed in the `[keys]` table of the config; run
+`dear keys` to see action names and the keys currently bound to them:
+
+```toml
+[keys]
+down = ["j", "Down", "Ctrl-n"]   # replaces the defaults for `down`
+open-link = []                   # unbinds it
+```
+
+A key you assign is removed from the action that had it by default; binding
+one key to two actions is an error. Key syntax: single characters (`G`, `/`),
+names (`Enter`, `Esc`, `Tab`, `Space`, `Up`, `PageDown`, `F1`, ...) and
+`Ctrl-` / `Alt-` prefixes. Ctrl-C always quits, and keys inside prompts and
+forms are fixed. The footer and `?` help show the configured keys.
 
 ## Folders
 
@@ -85,5 +102,6 @@ cargo fmt
 - `opml.rs` – OPML import/export
 - `refresh.rs` – background fetching; DB writes stay on the main thread
 - `plugin.rs` – plugin trait, registry, built-in plugins
+- `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
 - `ui.rs` – rendering; `tui.rs` – event loop
