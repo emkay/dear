@@ -11,6 +11,7 @@ use dear::config::{Config, MAX_DAYS, days_before};
 use dear::db::Db;
 use dear::feed::clean_line;
 use dear::feed::{Fetcher, HttpFetcher};
+use dear::model::parse_tags;
 use dear::plugin::{self, Registry};
 use dear::refresh::{Outcome, Refresher, refresh_feed, store};
 
@@ -34,9 +35,9 @@ enum Command {
         url: String,
         #[arg(long, short, default_value = "")]
         title: String,
-        /// Put the feed in this folder
-        #[arg(long, short)]
-        folder: Option<String>,
+        /// Tag the feed (repeat for several, or separate with commas)
+        #[arg(long = "tag", alias = "folder", value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// Subscribe to every feed in an OPML file (does not fetch them)
     Import { file: PathBuf },
@@ -106,9 +107,9 @@ fn main() -> Result<()> {
             let app = App::new(db, plugins, config)?;
             dear::tui::run(app, fetcher)?;
         }
-        Some(Command::Add { url, title, folder }) => {
+        Some(Command::Add { url, title, tags }) => {
             let feed = db.add_feed(&url, &title)?;
-            db.set_folder(feed.id, folder.as_deref())?;
+            db.set_feed_tags(feed.id, &parse_tags(&tags.join(",")))?;
             println!("added feed {}", feed.id);
             let report = refresh_feed(&mut db, &*fetcher, &plugins, &feed)?;
             match report.outcome {
@@ -139,16 +140,16 @@ fn main() -> Result<()> {
         }
         Some(Command::List) => {
             for s in db.feed_summaries()? {
-                // Titles, URLs and folders can come from feeds or OPML files:
+                // Titles, URLs and tags can come from feeds or OPML files:
                 // strip control characters before printing them.
                 let gone = if s.feed.gone { " (gone)" } else { "" };
-                let folder = s
-                    .feed
-                    .folder
-                    .map(|f| format!("[{}] ", clean_line(&f)))
-                    .unwrap_or_default();
+                let tags = if s.feed.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", clean_line(&s.feed.tags.join(", ")))
+                };
                 println!(
-                    "{:>4}  {:>4}/{:<4}  {folder}{}{gone}  <{}>",
+                    "{:>4}  {:>4}/{:<4}  {tags}{}{gone}  <{}>",
                     s.feed.id,
                     s.unread,
                     s.total,

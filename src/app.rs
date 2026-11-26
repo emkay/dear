@@ -1,7 +1,7 @@
 //! Application state and key handling, independent of the terminal so it can
 //! be unit tested.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::db::Db;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
-use crate::model::{Entry, Feed, FeedSummary, Stats};
+use crate::model::{Entry, Feed, FeedSummary, Stats, parse_tags};
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult};
 
@@ -25,8 +25,8 @@ pub enum View {
     Starred,
     /// Entries of one feed.
     Entries { feed_id: i64 },
-    /// Entries of every feed in a folder.
-    Folder { name: String },
+    /// Entries of every feed with a tag.
+    Tag { name: String },
     /// A single entry.
     Reader { entry_id: i64 },
     /// Entries from all feeds matching a search.
@@ -37,15 +37,15 @@ pub enum View {
 pub enum Field {
     Url,
     Title,
-    Folder,
+    Tags,
 }
 
 impl Field {
     fn next(self) -> Self {
         match self {
             Field::Url => Field::Title,
-            Field::Title => Field::Folder,
-            Field::Folder => Field::Url,
+            Field::Title => Field::Tags,
+            Field::Tags => Field::Url,
         }
     }
 
@@ -54,50 +54,66 @@ impl Field {
     }
 }
 
-/// A row in the feed list: a folder header or a feed.
+/// A row in the feed list: a tag header, or a feed listed under a tag (or
+/// under none).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeedRow {
-    Folder {
+    Tag {
         name: String,
         unread: i64,
         total: i64,
         collapsed: bool,
     },
-    Feed(FeedSummary),
+    /// A feed, and the tag group it is listed under.
+    Feed(FeedSummary, Option<String>),
 }
 
 /// Identifies a list row across reloads, so the cursor can follow it.
 #[derive(Debug, Clone, PartialEq)]
 enum Key {
-    /// An entry, or a feed in the feed list.
+    /// An entry.
     Id(i64),
-    Folder(String),
+    /// A feed in the feed list, under a tag group (a feed can be in several).
+    Feed(i64, Option<String>),
+    Tag(String),
 }
 
-/// Group feeds (already sorted unfiled-first, then by folder) under folder
-/// header rows, leaving out the feeds of `collapsed` folders.
+/// The feed list: untagged feeds first, then each tag (alphabetically, ignoring
+/// case) as a header row with its feeds under it. A feed with several tags is
+/// listed under each. The feeds of `collapsed` tags are left out.
 fn feed_rows(feeds: &[FeedSummary], collapsed: &HashSet<String>) -> Vec<FeedRow> {
-    let mut rows = Vec::new();
-    let mut current: Option<&str> = None;
+    let mut rows: Vec<FeedRow> = feeds
+        .iter()
+        .filter(|s| s.feed.tags.is_empty())
+        .map(|s| FeedRow::Feed(s.clone(), None))
+        .collect();
+    let mut by_tag: BTreeMap<String, (&str, Vec<&FeedSummary>)> = BTreeMap::new();
     for s in feeds {
-        let folder = s.feed.folder.as_deref();
-        if let Some(name) = folder
-            && current != Some(name)
-        {
-            let members = feeds
-                .iter()
-                .filter(|f| f.feed.folder.as_deref() == Some(name));
-            let (unread, total) = members.fold((0, 0), |(u, t), f| (u + f.unread, t + f.total));
-            rows.push(FeedRow::Folder {
-                name: name.to_string(),
-                unread,
-                total,
-                collapsed: collapsed.contains(name),
-            });
+        for tag in &s.feed.tags {
+            by_tag
+                .entry(tag.to_lowercase())
+                .or_insert_with(|| (tag, Vec::new()))
+                .1
+                .push(s);
         }
-        current = folder;
-        if folder.is_none_or(|name| !collapsed.contains(name)) {
-            rows.push(FeedRow::Feed(s.clone()));
+    }
+    for (name, members) in by_tag.into_values() {
+        let (unread, total) = members
+            .iter()
+            .fold((0, 0), |(u, t), f| (u + f.unread, t + f.total));
+        let is_collapsed = collapsed.contains(name);
+        rows.push(FeedRow::Tag {
+            name: name.to_string(),
+            unread,
+            total,
+            collapsed: is_collapsed,
+        });
+        if !is_collapsed {
+            rows.extend(
+                members
+                    .into_iter()
+                    .map(|s| FeedRow::Feed(s.clone(), Some(name.to_string()))),
+            );
         }
     }
     rows
@@ -109,7 +125,8 @@ pub struct FeedForm {
     pub editing: Option<i64>,
     pub url: String,
     pub title: String,
-    pub folder: String,
+    /// Comma-separated tags.
+    pub tags: String,
     pub focus: Field,
 }
 
@@ -134,8 +151,8 @@ pub enum Mode {
     Filter,
     /// Typing a query for a search across all entries.
     Search(String),
-    /// Renaming folder `old`; an empty name takes its feeds out of the folder.
-    RenameFolder {
+    /// Renaming tag `old`; an empty name removes the tag from its feeds.
+    RenameTag {
         old: String,
         name: String,
     },
@@ -163,6 +180,10 @@ fn is_web_url(link: &str) -> bool {
             .strip_prefix(scheme)
             .is_some_and(|rest| !rest.is_empty())
     })
+}
+
+fn has_tag(feed: &Feed, tag: &str) -> bool {
+    feed.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
 }
 
 /// Case-insensitive substring match against any of `fields`.
@@ -193,7 +214,7 @@ pub struct App {
     /// to a different list, kept while reading.
     pub filter: String,
     pub feeds: Vec<FeedSummary>,
-    /// `feeds` grouped by folder, as shown in the feed list.
+    /// `feeds` grouped by tag, as shown in the feed list.
     pub rows: Vec<FeedRow>,
     pub entries: Vec<Entry>,
     pub stats: Stats,
@@ -261,13 +282,13 @@ impl App {
     fn selected_key(&self) -> Option<Key> {
         match self.view() {
             View::Feeds => self.rows.get(self.selected).map(|r| match r {
-                FeedRow::Folder { name, .. } => Key::Folder(name.clone()),
-                FeedRow::Feed(s) => Key::Id(s.feed.id),
+                FeedRow::Tag { name, .. } => Key::Tag(name.clone()),
+                FeedRow::Feed(s, tag) => Key::Feed(s.feed.id, tag.clone()),
             }),
             View::Dashboard
             | View::Starred
             | View::Entries { .. }
-            | View::Folder { .. }
+            | View::Tag { .. }
             | View::Search { .. } => self.entries.get(self.selected).map(|e| Key::Id(e.id)),
             View::Reader { .. } => None,
         }
@@ -278,7 +299,7 @@ impl App {
             View::Dashboard
             | View::Starred
             | View::Entries { .. }
-            | View::Folder { .. }
+            | View::Tag { .. }
             | View::Search { .. } => self.entries.len(),
             View::Feeds => self.rows.len(),
             // The reader steps through the list it was opened from.
@@ -303,7 +324,7 @@ impl App {
             View::Starred => self.entries = self.db.starred_entries()?,
             View::Feeds => {}
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
-            View::Folder { name } => self.entries = self.db.entries_for_folder(&name)?,
+            View::Tag { name } => self.entries = self.db.entries_for_tag(&name)?,
             View::Search { query } => self.entries = self.db.search_entries(&query)?,
             View::Reader { entry_id } => {
                 self.reader = self.db.entry(entry_id)?.map(|entry| Reader {
@@ -316,8 +337,8 @@ impl App {
         if !q.is_empty() {
             match self.view() {
                 View::Feeds => self.feeds.retain(|s| {
-                    let folder = s.feed.folder.as_deref().unwrap_or_default();
-                    matches(&q, &[&s.feed.title, &s.feed.url, folder])
+                    matches(&q, &[&s.feed.title, &s.feed.url])
+                        || s.feed.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 }),
                 // The reader keeps the (already filtered) list it came from.
                 View::Reader { .. } => {}
@@ -327,24 +348,29 @@ impl App {
                 }),
             }
         }
-        // While filtering, show every match even inside collapsed folders.
+        // While filtering, show every match even inside collapsed tags.
         let collapsed = if self.filter.is_empty() {
-            self.db.collapsed_folders()?
+            self.db.collapsed_tags()?
         } else {
             HashSet::new()
         };
         self.rows = feed_rows(&self.feeds, &collapsed);
         let found = select.and_then(|key| match (self.view(), key) {
-            (View::Feeds, Key::Folder(name)) => self
+            (View::Feeds, Key::Tag(name)) => self.rows.iter().position(
+                |r| matches!(r, FeedRow::Tag { name: n, .. } if n.eq_ignore_ascii_case(&name)),
+            ),
+            // The same feed under the same tag, else anywhere.
+            (View::Feeds, Key::Feed(id, tag)) => self
                 .rows
                 .iter()
-                .position(|r| matches!(r, FeedRow::Folder { name: n, .. } if *n == name)),
-            (View::Feeds, Key::Id(id)) => self
-                .rows
-                .iter()
-                .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == id)),
+                .position(|r| matches!(r, FeedRow::Feed(s, t) if s.feed.id == id && *t == tag))
+                .or_else(|| {
+                    self.rows
+                        .iter()
+                        .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == id))
+                }),
             (_, Key::Id(id)) => self.entries.iter().position(|e| e.id == id),
-            (_, Key::Folder(_)) => None,
+            _ => None,
         });
         if let Some(i) = found {
             self.selected = i;
@@ -368,7 +394,7 @@ impl App {
             View::Dashboard
             | View::Starred
             | View::Entries { .. }
-            | View::Folder { .. }
+            | View::Tag { .. }
             | View::Search { .. } => self.entries.get(self.selected),
             View::Feeds => None,
         }
@@ -380,42 +406,42 @@ impl App {
         let id = match self.view() {
             View::Feeds => {
                 return match self.rows.get(self.selected)? {
-                    FeedRow::Feed(s) => Some(s.feed.clone()),
-                    FeedRow::Folder { .. } => None,
+                    FeedRow::Feed(s, _) => Some(s.feed.clone()),
+                    FeedRow::Tag { .. } => None,
                 };
             }
             View::Entries { feed_id } => *feed_id,
             View::Dashboard
             | View::Starred
-            | View::Folder { .. }
+            | View::Tag { .. }
             | View::Reader { .. }
             | View::Search { .. } => self.current_entry()?.feed_id,
         };
         self.db.feed(id).ok().flatten()
     }
 
-    /// The folder header under the cursor in the feed list.
-    fn selected_folder_row(&self) -> Option<&str> {
+    /// The tag header under the cursor in the feed list.
+    fn selected_tag_row(&self) -> Option<&str> {
         match (self.view(), self.rows.get(self.selected)) {
-            (View::Feeds, Some(FeedRow::Folder { name, .. })) => Some(name),
+            (View::Feeds, Some(FeedRow::Tag { name, .. })) => Some(name),
             _ => None,
         }
     }
 
-    /// The folder the user is "on": a folder row, or the open folder view.
-    fn current_folder(&self) -> Option<String> {
+    /// The tag the user is "on": a tag row, or the open tag view.
+    fn current_tag(&self) -> Option<String> {
         match self.view() {
-            View::Folder { name } => Some(name.clone()),
-            _ => self.selected_folder_row().map(str::to_string),
+            View::Tag { name } => Some(name.clone()),
+            _ => self.selected_tag_row().map(str::to_string),
         }
     }
 
-    /// In the feed list: the selected folder row's name, or the folder of
+    /// In the feed list: the selected tag row's name, or the tag group of
     /// the selected feed.
-    fn folder_at_cursor(&self) -> Option<String> {
+    fn tag_at_cursor(&self) -> Option<String> {
         match (self.view(), self.rows.get(self.selected)?) {
-            (View::Feeds, FeedRow::Folder { name, .. }) => Some(name.clone()),
-            (View::Feeds, FeedRow::Feed(s)) => s.feed.folder.clone(),
+            (View::Feeds, FeedRow::Tag { name, .. }) => Some(name.clone()),
+            (View::Feeds, FeedRow::Feed(_, tag)) => tag.clone(),
             _ => None,
         }
     }
@@ -503,21 +529,21 @@ impl App {
                 }
                 self.reload()?;
             }
-            Mode::RenameFolder { old, mut name } => match key.code {
+            Mode::RenameTag { old, mut name } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
-                    self.db.rename_folder(&old, Some(&name))?;
+                    self.db.rename_tag(&old, Some(&name))?;
                     let name = name.trim().to_string();
                     self.status = Some(if name.is_empty() {
-                        format!("removed folder {old}")
+                        format!("removed tag {old}")
                     } else {
                         format!("renamed {old} to {name}")
                     });
-                    self.load((!name.is_empty()).then_some(Key::Folder(name)))?;
+                    self.load((!name.is_empty()).then_some(Key::Tag(name)))?;
                 }
                 _ => {
                     edit_line(&mut name, key);
-                    self.mode = Mode::RenameFolder { old, name };
+                    self.mode = Mode::RenameTag { old, name };
                 }
             },
             Mode::Search(mut query) => match key.code {
@@ -567,7 +593,7 @@ impl App {
         let field = match form.focus {
             Field::Url => &mut form.url,
             Field::Title => &mut form.title,
-            Field::Folder => &mut form.folder,
+            Field::Tags => &mut form.tags,
         };
         match key.code {
             KeyCode::Esc => return Ok(()),
@@ -591,12 +617,12 @@ impl App {
         match form.editing {
             Some(id) => {
                 self.db.update_feed(id, &form.url, &form.title)?;
-                self.db.set_folder(id, Some(&form.folder))?;
+                self.db.set_feed_tags(id, &parse_tags(&form.tags))?;
                 self.status = Some("feed updated".into());
             }
             None => {
                 let feed = self.db.add_feed(&form.url, &form.title)?;
-                self.db.set_folder(feed.id, Some(&form.folder))?;
+                self.db.set_feed_tags(feed.id, &parse_tags(&form.tags))?;
                 self.status = Some(format!("added {}", feed.title));
                 self.refresh_now([feed]);
             }
@@ -663,14 +689,14 @@ impl App {
                     editing: None,
                     url: String::new(),
                     title: String::new(),
-                    // Adding while on a folder puts the new feed in it.
-                    folder: self.current_folder().unwrap_or_default(),
+                    // Adding while on a tag gives the new feed that tag.
+                    tags: self.current_tag().unwrap_or_default(),
                     focus: Field::Url,
                 })
             }
             Action::Edit => {
-                if let Some(name) = self.selected_folder_row() {
-                    self.mode = Mode::RenameFolder {
+                if let Some(name) = self.selected_tag_row() {
+                    self.mode = Mode::RenameTag {
                         old: name.to_string(),
                         name: name.to_string(),
                     };
@@ -679,17 +705,15 @@ impl App {
                         editing: Some(feed.id),
                         url: feed.url,
                         title: feed.title,
-                        folder: feed.folder.unwrap_or_default(),
+                        tags: feed.tags.join(", "),
                         focus: Field::Url,
                     });
                 }
             }
             Action::Delete => {
-                if self.selected_folder_row().is_some() {
+                if self.selected_tag_row().is_some() {
                     let edit = self.key_hint(Action::Edit);
-                    self.status = Some(format!(
-                        "to remove a folder, press {edit} and clear its name"
-                    ));
+                    self.status = Some(format!("to remove a tag, press {edit} and clear its name"));
                 } else if let Some(feed) = self.current_feed() {
                     self.mode = Mode::Confirm {
                         prompt: format!("Delete \"{}\" and all its entries?", feed.title),
@@ -701,9 +725,9 @@ impl App {
                 }
             }
             Action::Refresh => {
-                if let Some(name) = self.current_folder() {
-                    let in_folder = self.live_feeds()?.into_iter();
-                    self.refresh_now(in_folder.filter(|f| f.folder.as_deref() == Some(&name)));
+                if let Some(name) = self.current_tag() {
+                    let tagged = self.live_feeds()?.into_iter();
+                    self.refresh_now(tagged.filter(|f| has_tag(f, &name)));
                 } else if let Some(feed) = self.current_feed() {
                     // A single feed is retried even if it's gone.
                     self.refresh_now([feed]);
@@ -771,37 +795,33 @@ impl App {
                 }
             }
             Action::ToggleFold | Action::ToggleFoldAll if self.view() != &View::Feeds => {}
-            Action::ToggleFold => match self.folder_at_cursor() {
+            Action::ToggleFold => match self.tag_at_cursor() {
                 Some(name) => {
-                    let collapsed = self.db.collapsed_folders()?.contains(&name);
+                    let collapsed = self.db.collapsed_tags()?.contains(&name);
                     self.db.set_collapsed(&name, !collapsed)?;
-                    // Collapsing from a feed row moves the cursor to its folder.
-                    self.load(Some(Key::Folder(name)))?;
+                    // Collapsing from a feed row moves the cursor to its tag.
+                    self.load(Some(Key::Tag(name)))?;
                 }
-                None => self.status = Some("not in a folder".into()),
+                None => self.status = Some("not under a tag".into()),
             },
             Action::ToggleFoldAll => {
-                // All folders, not just those matching an active filter.
-                let folders: HashSet<String> = self
-                    .db
-                    .feeds()?
-                    .into_iter()
-                    .filter_map(|f| f.folder)
-                    .collect();
+                // All tags, not just those matching an active filter.
+                let tags: HashSet<String> =
+                    self.db.feeds()?.into_iter().flat_map(|f| f.tags).collect();
                 // Collapse everything unless it already is; then expand all.
-                let collapse = folders != self.db.collapsed_folders()?;
-                for name in &folders {
+                let collapse = tags != self.db.collapsed_tags()?;
+                for name in &tags {
                     self.db.set_collapsed(name, collapse)?;
                 }
-                let keep = match (collapse, self.folder_at_cursor()) {
-                    (true, Some(name)) => Some(Key::Folder(name)),
+                let keep = match (collapse, self.tag_at_cursor()) {
+                    (true, Some(name)) => Some(Key::Tag(name)),
                     _ => self.selected_key(),
                 };
                 self.load(keep)?;
             }
             Action::MarkAllRead => {
-                if let Some(name) = self.current_folder() {
-                    let n = self.db.mark_folder_read(&name)?;
+                if let Some(name) = self.current_tag() {
+                    let n = self.db.mark_tag_read(&name)?;
                     self.status = Some(format!("marked {n} entries read in {name}"));
                     self.reload()?;
                 } else if let Some(feed) = self.current_feed() {
@@ -832,8 +852,8 @@ impl App {
         match self.view() {
             View::Feeds => {
                 let view = match self.rows.get(self.selected) {
-                    Some(FeedRow::Folder { name, .. }) => View::Folder { name: name.clone() },
-                    Some(FeedRow::Feed(s)) => View::Entries { feed_id: s.feed.id },
+                    Some(FeedRow::Tag { name, .. }) => View::Tag { name: name.clone() },
+                    Some(FeedRow::Feed(s, _)) => View::Entries { feed_id: s.feed.id },
                     None => return Ok(()),
                 };
                 let cursor = self.selected_key();
@@ -843,7 +863,7 @@ impl App {
             View::Dashboard
             | View::Starred
             | View::Entries { .. }
-            | View::Folder { .. }
+            | View::Tag { .. }
             | View::Search { .. } => {
                 // `selected` keeps pointing into the list while reading, so
                 // next/previous can step through it.
@@ -896,13 +916,13 @@ impl App {
     }
 
     /// The next row after the cursor with something unread: an unread entry,
-    /// or in the feed list a feed or folder with unread entries.
+    /// or in the feed list a feed or tag with unread entries.
     fn next_unread(&self) -> Option<usize> {
         let after = self.selected + 1;
         match self.view() {
             View::Feeds => self.rows.iter().skip(after).position(|r| match r {
-                FeedRow::Folder { unread, .. } => *unread > 0,
-                FeedRow::Feed(s) => s.unread > 0,
+                FeedRow::Tag { unread, .. } => *unread > 0,
+                FeedRow::Feed(s, _) => s.unread > 0,
             }),
             _ => self.entries.iter().skip(after).position(|e| !e.read),
         }
@@ -1343,15 +1363,15 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("no more unread"));
         assert_eq!(app.entries[app.selected].title, "Second post");
 
-        // In the feed list it jumps to feeds / folders with unread entries.
+        // In the feed list it jumps to feeds / tags with unread entries.
         let empty = app
             .db
             .add_feed("https://empty.example/rss", "AAA empty")
             .unwrap();
         app.handle_key(key('2'));
-        assert!(matches!(&app.rows[0], FeedRow::Feed(s) if s.feed.id == empty.id));
+        assert!(matches!(&app.rows[0], FeedRow::Feed(s, _) if s.feed.id == empty.id));
         app.handle_key(key('N'));
-        assert!(matches!(&app.rows[app.selected], FeedRow::Feed(s) if s.unread > 0));
+        assert!(matches!(&app.rows[app.selected], FeedRow::Feed(s, _) if s.unread > 0));
     }
 
     #[test]
@@ -1481,13 +1501,13 @@ mod tests {
         );
     }
 
-    /// Two feeds in folder "Tech", one unfiled; returns (app, unfiled, tech feeds).
-    fn app_with_folders() -> (App, Feed, [Feed; 2]) {
+    /// Two feeds tagged "Tech", one untagged; returns (app, unfiled, tech feeds).
+    fn app_with_tags() -> (App, Feed, [Feed; 2]) {
         let (mut app, unfiled) = app_with_feed();
         let a = app.db.add_feed("https://a.example/rss", "A").unwrap();
         let b = app.db.add_feed("https://b.example/rss", "B").unwrap();
         for f in [&a, &b] {
-            app.db.set_folder(f.id, Some("Tech")).unwrap();
+            app.db.set_feed_tags(f.id, &["Tech".into()]).unwrap();
         }
         let item = |g: &str| {
             format!(
@@ -1502,16 +1522,16 @@ mod tests {
     }
 
     #[test]
-    fn feed_list_groups_by_folder() {
-        let (app, unfiled, [a, b]) = app_with_folders();
+    fn feed_list_groups_by_tag() {
+        let (app, unfiled, [a, b]) = app_with_tags();
         let ids = |r: &FeedRow| match r {
-            FeedRow::Folder {
+            FeedRow::Tag {
                 name,
                 unread,
                 total,
                 ..
             } => format!("{name} {unread}/{total}"),
-            FeedRow::Feed(s) => s.feed.id.to_string(),
+            FeedRow::Feed(s, _) => s.feed.id.to_string(),
         };
         let rows: Vec<_> = app.rows.iter().map(ids).collect();
         assert_eq!(
@@ -1526,28 +1546,24 @@ mod tests {
     }
 
     #[test]
-    fn open_folder_and_act_on_it() {
-        let (mut app, _, _) = app_with_folders();
+    fn open_tag_and_act_on_it() {
+        let (mut app, _, _) = app_with_tags();
         app.handle_key(key('j'));
         app.handle_key(key('r'));
         assert_eq!(
             app.start_refreshes().len(),
             2,
-            "r on a folder refreshes its feeds"
+            "r on a tag refreshes its feeds"
         );
 
         app.handle_key(key('l'));
         assert_eq!(
             app.view(),
-            &View::Folder {
+            &View::Tag {
                 name: "Tech".into()
             }
         );
-        assert_eq!(
-            app.entries.len(),
-            2,
-            "entries from every feed in the folder"
-        );
+        assert_eq!(app.entries.len(), 2, "entries from every feed in the tag");
         app.handle_key(key('M'));
         assert!(app.entries.iter().all(|e| e.read));
         assert_eq!(app.stats.unread, 2, "other feeds untouched");
@@ -1555,20 +1571,20 @@ mod tests {
         app.handle_key(key('h'));
         assert_eq!(app.view(), &View::Feeds);
         assert!(
-            matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Tech"),
-            "cursor back on the folder row"
+            matches!(&app.rows[app.selected], FeedRow::Tag { name, .. } if name == "Tech"),
+            "cursor back on the tag row"
         );
         app.handle_key(key('d'));
         assert!(
             matches!(app.mode, Mode::Normal),
-            "folders aren't deleted with d"
+            "tags aren't deleted with d"
         );
         assert_eq!(app.db.feeds().unwrap().len(), 3);
     }
 
     #[test]
-    fn rename_and_remove_folder() {
-        let (mut app, _, _) = app_with_folders();
+    fn rename_and_remove_tag() {
+        let (mut app, _, _) = app_with_tags();
         app.handle_key(key('j'));
         app.handle_key(key('e'));
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
@@ -1576,21 +1592,21 @@ mod tests {
         type_str(&mut app, "Rust");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(
-            matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Rust"),
-            "cursor follows the renamed folder"
+            matches!(&app.rows[app.selected], FeedRow::Tag { name, .. } if name == "Rust"),
+            "cursor follows the renamed tag"
         );
 
         app.handle_key(key('e'));
         app.handle_key(ctrl_u);
         app.handle_key(KeyEvent::from(KeyCode::Enter));
-        assert!(app.rows.iter().all(|r| matches!(r, FeedRow::Feed(_))));
-        assert!(app.db.feeds().unwrap().iter().all(|f| f.folder.is_none()));
+        assert!(app.rows.iter().all(|r| matches!(r, FeedRow::Feed(..))));
+        assert!(app.db.feeds().unwrap().iter().all(|f| f.tags.is_empty()));
     }
 
     #[test]
-    fn form_sets_folder() {
-        let (mut app, _, [a, _]) = app_with_folders();
-        // Adding while on the folder row pre-fills the folder.
+    fn form_sets_tags() {
+        let (mut app, _, [a, _]) = app_with_tags();
+        // Adding while on a tag row pre-fills that tag.
         app.handle_key(key('j'));
         app.handle_key(key('a'));
         type_str(&mut app, "https://c.example/rss");
@@ -1601,63 +1617,118 @@ mod tests {
             .unwrap()
             .into_iter()
             .find(|f| f.title.contains("c.example"));
-        assert_eq!(c.unwrap().folder.as_deref(), Some("Tech"));
+        assert_eq!(c.unwrap().tags, vec!["Tech"]);
 
-        // Editing a feed: Shift-Tab from URL wraps to the folder field.
+        // Editing a feed: Shift-Tab from URL wraps to the tags field.
         let row = app
             .rows
             .iter()
-            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == a.id))
+            .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == a.id))
             .unwrap();
         app.selected = row;
         app.handle_key(key('e'));
         app.handle_key(KeyEvent::from(KeyCode::BackTab));
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         app.handle_key(ctrl_u);
-        type_str(&mut app, "News");
+        type_str(&mut app, "News, #rust ,news");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(
-            app.db.feed(a.id).unwrap().unwrap().folder.as_deref(),
-            Some("News")
+            app.db.feed(a.id).unwrap().unwrap().tags,
+            vec!["News", "rust"]
         );
+        // The form shows the current tags when editing again.
+        app.handle_key(key('e'));
+        let Mode::Form(form) = &app.mode else {
+            panic!("expected the form")
+        };
+        assert_eq!(form.tags, "News, rust");
     }
 
     #[test]
-    fn collapse_and_expand_folders() {
-        let (mut app, _, [a, _]) = app_with_folders();
+    fn a_feed_with_several_tags_is_listed_under_each() {
+        let (mut app, _, [a, b]) = app_with_tags();
+        app.db
+            .set_feed_tags(a.id, &["Tech".into(), "Rust".into()])
+            .unwrap();
+        app.reload().unwrap();
+        let shown: Vec<String> = app
+            .rows
+            .iter()
+            .map(|r| match r {
+                FeedRow::Tag { name, unread, .. } => format!("#{name} {unread}"),
+                FeedRow::Feed(s, _) => s.feed.title.clone(),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec!["Sample Feed", "#Rust 1", "A", "#Tech 2", "A", "B"]
+        );
+
+        // The cursor stays in the tag group it was in across a reload.
+        let under_tech = app
+            .rows
+            .iter()
+            .position(
+                |r| matches!(r, FeedRow::Feed(s, Some(t)) if s.feed.id == a.id && t == "Tech"),
+            )
+            .unwrap();
+        app.selected = under_tech;
+        app.reload().unwrap();
+        assert_eq!(app.selected, under_tech);
+        // ...and when coming back from the feed.
+        app.handle_key(key('l'));
+        app.handle_key(key('h'));
+        assert_eq!(app.selected, under_tech);
+
+        // Opening a tag shows entries from all its feeds.
+        app.selected = 1;
+        app.handle_key(key('l'));
+        assert_eq!(
+            app.view(),
+            &View::Tag {
+                name: "Rust".into()
+            }
+        );
+        assert_eq!(app.entries.len(), 1);
+        let _ = b;
+    }
+
+    #[test]
+    fn collapse_and_expand_tags() {
+        let (mut app, _, [a, _]) = app_with_tags();
         let shown = |app: &App| -> Vec<String> {
             app.rows
                 .iter()
                 .map(|r| match r {
-                    FeedRow::Folder {
+                    FeedRow::Tag {
                         name, collapsed, ..
                     } => format!("{}{name}", if *collapsed { "+" } else { "-" }),
-                    FeedRow::Feed(s) => s.feed.title.clone(),
+                    FeedRow::Feed(s, _) => s.feed.title.clone(),
                 })
                 .collect()
         };
         assert_eq!(shown(&app), vec!["Sample Feed", "-Tech", "A", "B"]);
 
-        // z on a feed collapses its folder and moves the cursor there.
+        // z on a feed collapses its tag and moves the cursor there.
         app.selected = 2;
         app.handle_key(key('z'));
         assert_eq!(shown(&app), vec!["Sample Feed", "+Tech"]);
         assert_eq!(app.selected, 1);
         assert!(
-            app.db.collapsed_folders().unwrap().contains("Tech"),
+            app.db.collapsed_tags().unwrap().contains("Tech"),
             "persisted"
         );
         assert!(
-            matches!(&app.rows[1], FeedRow::Folder { unread: 2, .. }),
+            matches!(&app.rows[1], FeedRow::Tag { unread: 2, .. }),
             "counts still shown when collapsed"
         );
 
-        // A collapsed folder still opens.
+        // A collapsed tag still opens.
         app.handle_key(key('l'));
         assert_eq!(app.entries.len(), 2);
         app.handle_key(key('h'));
 
-        // Filtering shows matches inside collapsed folders.
+        // Filtering shows matches inside collapsed tags.
         app.handle_key(key('/'));
         type_str(&mut app, "a");
         assert!(shown(&app).contains(&"A".to_string()));
@@ -1670,16 +1741,16 @@ mod tests {
         // z on an unfiled feed does nothing.
         app.selected = 0;
         app.handle_key(key('z'));
-        assert_eq!(app.status.as_deref(), Some("not in a folder"));
+        assert_eq!(app.status.as_deref(), Some("not under a tag"));
 
-        // Z collapses all, then expands all; the cursor follows its folder.
+        // Z collapses all, then expands all; the cursor follows its tag.
         let b_row = 3;
         app.selected = b_row;
-        app.db.set_folder(a.id, Some("Other")).unwrap();
+        app.db.set_feed_tags(a.id, &["Other".into()]).unwrap();
         app.reload().unwrap();
         app.handle_key(key('Z'));
         assert_eq!(shown(&app), vec!["Sample Feed", "+Other", "+Tech"]);
-        assert!(matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Tech"));
+        assert!(matches!(&app.rows[app.selected], FeedRow::Tag { name, .. } if name == "Tech"));
         app.handle_key(key('Z'));
         assert_eq!(
             shown(&app),
@@ -1689,30 +1760,30 @@ mod tests {
         // Not a feed-list key elsewhere.
         app.handle_key(key('1'));
         app.handle_key(key('Z'));
-        assert!(app.db.collapsed_folders().unwrap().is_empty());
+        assert!(app.db.collapsed_tags().unwrap().is_empty());
     }
 
     #[test]
     fn fold_all_while_filtering_toggles() {
-        let (mut app, _, _) = app_with_folders();
+        let (mut app, _, _) = app_with_tags();
         app.handle_key(key('/'));
         type_str(&mut app, "a");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         app.handle_key(key('Z'));
-        assert!(app.db.collapsed_folders().unwrap().contains("Tech"));
+        assert!(app.db.collapsed_tags().unwrap().contains("Tech"));
         app.handle_key(key('Z'));
         assert!(
-            app.db.collapsed_folders().unwrap().is_empty(),
+            app.db.collapsed_tags().unwrap().is_empty(),
             "second Z expands"
         );
     }
 
     #[test]
-    fn filter_matches_folder_name() {
-        let (mut app, _, _) = app_with_folders();
+    fn filter_matches_tag_name() {
+        let (mut app, _, _) = app_with_tags();
         app.handle_key(key('/'));
         type_str(&mut app, "tech");
-        assert_eq!(app.rows.len(), 3, "folder header plus its two feeds");
+        assert_eq!(app.rows.len(), 3, "tag header plus its two feeds");
     }
 
     #[test]
@@ -1883,7 +1954,7 @@ mod tests {
         app.selected = app
             .rows
             .iter()
-            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == gone.id))
+            .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == gone.id))
             .unwrap();
         app.handle_key(key('r'));
         assert_eq!(app.start_refreshes()[0].id, gone.id);

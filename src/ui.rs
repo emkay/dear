@@ -28,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.view().clone() {
         View::Dashboard => draw_entries(frame, app, body, "Inbox", true),
         View::Starred => draw_entries(frame, app, body, "Starred", true),
-        View::Folder { name } => draw_entries(frame, app, body, &name, true),
+        View::Tag { name } => draw_entries(frame, app, body, &name, true),
         View::Feeds => draw_feeds(frame, app, body),
         View::Entries { feed_id } => {
             let title = app
@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
 
     match &app.mode {
-        Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameFolder { .. } => {}
+        Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameTag { .. } => {}
         Mode::Help => draw_help(frame, app),
         Mode::Confirm { prompt, .. } => {
             let area = centered(frame.area(), 50, 5);
@@ -70,7 +70,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let block = Block::bordered().title(title);
             let inner = block.inner(area);
             frame.render_widget(block, area);
-            let [url, name, folder, hint] = Layout::vertical([
+            let [url, name, tags, hint] = Layout::vertical([
                 Constraint::Length(2),
                 Constraint::Length(2),
                 Constraint::Length(2),
@@ -98,12 +98,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 name,
             );
             frame.render_widget(
-                Paragraph::new(field("Folder", &form.folder, form.focus == Field::Folder)),
-                folder,
+                Paragraph::new(field("Tags", &form.tags, form.focus == Field::Tags)),
+                tags,
             );
             frame.render_widget(
-                Paragraph::new("Tab: next field  Enter: save  Esc: cancel  (folder optional)")
-                    .dim(),
+                Paragraph::new(
+                    "Tab: next field  Enter: save  Esc: cancel  (tags: comma-separated, optional)",
+                )
+                .dim(),
                 hint,
             );
         }
@@ -148,7 +150,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let text = match (&app.mode, &app.status) {
         (Mode::Filter, _) => prompt("/", &app.filter),
         (Mode::Search(q), _) => prompt("search: ", q),
-        (Mode::RenameFolder { name, .. }, _) => prompt("rename folder (empty removes): ", name),
+        (Mode::RenameTag { name, .. }, _) => prompt("rename tag (empty removes): ", name),
         (_, Some(s)) => Line::from(s.clone()).yellow(),
         (_, None) => Line::from(footer_hints(app)).dim(),
     };
@@ -189,12 +191,12 @@ fn footer_hints(app: &App) -> String {
             (&[Filter], "filter"),
             (&[Help], "help"),
         ],
-        View::Folder { .. } => &[
+        View::Tag { .. } => &[
             (&[Down, Up], "move"),
             (&[Open], "open"),
             (&[Back], "back"),
             (&[ToggleRead], "toggle read"),
-            (&[MarkAllRead], "mark folder read"),
+            (&[MarkAllRead], "mark tag read"),
             (&[Help], "help"),
         ],
         View::Search { .. } => &[
@@ -347,7 +349,7 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
         .map(|row| {
             let mut spans = Vec::new();
             match row {
-                FeedRow::Folder {
+                FeedRow::Tag {
                     name,
                     unread,
                     total,
@@ -360,9 +362,9 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                         Style::new().bold().blue(),
                     ));
                 }
-                FeedRow::Feed(s) => {
+                FeedRow::Feed(s, tag) => {
                     spans.extend(counts(s.unread, s.total));
-                    let indent = if s.feed.folder.is_some() { "    " } else { "" };
+                    let indent = if tag.is_some() { "    " } else { "" };
                     spans.push(Span::raw(indent));
                     if s.feed.gone {
                         spans.push(Span::styled("✗ ", Style::new().red()));
@@ -460,15 +462,12 @@ fn draw_help(frame: &mut Frame, app: &App) {
             "dashboard / feeds / starred",
         ),
         (&[Add], "add feed"),
-        (&[Edit], "edit feed / rename folder"),
+        (&[Edit], "edit feed / rename tag"),
         (&[Delete], "delete feed"),
-        (
-            &[ToggleFold, ToggleFoldAll],
-            "collapse / expand folder / all",
-        ),
+        (&[ToggleFold, ToggleFoldAll], "collapse / expand tag / all"),
         (&[Refresh, RefreshAll], "refresh / refresh all"),
         (&[ToggleRead], "toggle read"),
-        (&[MarkAllRead], "mark feed / folder read"),
+        (&[MarkAllRead], "mark feed / tag read"),
         (&[ToggleStar], "star / unstar entry"),
         (&[ToggleArchive, ArchiveAll], "archive entry / all in list"),
         (&[OpenLink], "open link in browser"),
@@ -623,7 +622,7 @@ mod tests {
         let s = screen(&mut app);
         assert!(s.contains("Feeds (1)"), "{s}");
 
-        app.db.set_folder(feed.id, Some("Tech")).unwrap();
+        app.db.set_feed_tags(feed.id, &["Tech".into()]).unwrap();
         app.reload().unwrap();
         let s = screen(&mut app);
         assert!(s.contains("▾ Tech"), "{s}");
@@ -639,7 +638,7 @@ mod tests {
         app.selected = app
             .rows
             .iter()
-            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == empty.id))
+            .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == empty.id))
             .unwrap();
         app.perform(crate::app::Action::Open).unwrap();
         let s = screen(&mut app);

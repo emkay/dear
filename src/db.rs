@@ -1,6 +1,6 @@
 //! SQLite persistence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
-use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats};
+use crate::model::{Entry, Feed, FeedSummary, NewEntry, Stats, tag_name};
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -81,6 +81,29 @@ ALTER TABLE feeds ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE feeds ADD COLUMN next_fetch_after TEXT;
 ALTER TABLE feeds ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 "#,
+    // 9: tags replace folders. A feed can have several tags; each folder
+    // becomes a tag (folders differing only in case merge), keeping its
+    // collapsed state.
+    r#"
+CREATE TABLE tags (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    collapsed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE feed_tags (
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (feed_id, tag_id)
+) WITHOUT ROWID;
+CREATE INDEX feed_tags_tag ON feed_tags(tag_id);
+INSERT OR IGNORE INTO tags (name)
+    SELECT folder FROM feeds WHERE folder IS NOT NULL ORDER BY id;
+INSERT INTO feed_tags (feed_id, tag_id)
+    SELECT f.id, t.id FROM feeds f JOIN tags t ON t.name = f.folder;
+UPDATE tags SET collapsed = 1 WHERE name IN (SELECT name FROM collapsed_folders);
+DROP TABLE collapsed_folders;
+ALTER TABLE feeds DROP COLUMN folder;
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -112,17 +135,20 @@ fn title_or_url<'a>(title: &'a str, url: &'a str) -> &'a str {
     }
 }
 
-/// Normalise a folder name: blank means "no folder".
-fn folder_name(folder: Option<&str>) -> Option<&str> {
-    folder.map(str::trim).filter(|f| !f.is_empty())
-}
+const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 
-/// Unfiled feeds first, then by folder, then by title.
-/// The case-sensitive `f.folder` tiebreak keeps folders whose names differ
-/// only in case ("Tech", "tech") contiguous, as `feed_rows` and OPML export
-/// expect.
-const FEED_ORDER: &str = "ORDER BY f.folder IS NOT NULL, f.folder COLLATE NOCASE, f.folder, \
-     f.title COLLATE NOCASE";
+/// Ids of feeds with the tag named `?1` (case-insensitive).
+const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
+     JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
+
+/// Remove tags no feed has any more.
+fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM feed_tags)",
+        [],
+    )?;
+    Ok(())
+}
 
 fn ts(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339()
@@ -138,7 +164,7 @@ fn feed_from_row(r: &Row<'_>) -> rusqlite::Result<Feed> {
         id: r.get("id")?,
         url: r.get("url")?,
         title: r.get("title")?,
-        folder: r.get("folder")?,
+        tags: Vec::new(), // filled in by `attach_tags`
         last_fetched: parse_ts(r.get("last_fetched")?),
         last_error: r.get("last_error")?,
         etag: r.get("etag")?,
@@ -262,22 +288,46 @@ impl Db {
         if n == 0 {
             bail!("no feed with id {id}");
         }
+        prune_tags(&self.conn)?;
         Ok(())
     }
 
     pub fn feed(&self, id: i64) -> Result<Option<Feed>> {
-        Ok(self
+        let feed = self
             .conn
             .query_row("SELECT * FROM feeds WHERE id = ?1", [id], feed_from_row)
-            .optional()?)
+            .optional()?;
+        let mut feeds: Vec<Feed> = feed.into_iter().collect();
+        self.attach_tags(feeds.iter_mut())?;
+        Ok(feeds.pop())
     }
 
+    /// All feeds, by title, with their tags.
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut stmt = self
             .conn
             .prepare(&format!("SELECT * FROM feeds f {FEED_ORDER}"))?;
         let rows = stmt.query_map([], feed_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut feeds: Vec<Feed> = rows.collect::<rusqlite::Result<_>>()?;
+        self.attach_tags(feeds.iter_mut())?;
+        Ok(feeds)
+    }
+
+    /// Fill in each feed's tags, sorted by name.
+    fn attach_tags<'a>(&self, feeds: impl Iterator<Item = &'a mut Feed>) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ft.feed_id, t.name FROM feed_tags ft JOIN tags t ON t.id = ft.tag_id \
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let mut by_feed: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (feed_id, name) = row?;
+            by_feed.entry(feed_id).or_default().push(name);
+        }
+        for feed in feeds {
+            feed.tags = by_feed.remove(&feed.id).unwrap_or_default();
+        }
+        Ok(())
     }
 
     pub fn feed_summaries(&self) -> Result<Vec<FeedSummary>> {
@@ -295,55 +345,88 @@ impl Db {
                 total: r.get("total")?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut summaries: Vec<FeedSummary> = rows.collect::<rusqlite::Result<_>>()?;
+        self.attach_tags(summaries.iter_mut().map(|s| &mut s.feed))?;
+        Ok(summaries)
     }
 
-    pub fn set_folder(&self, feed_id: i64, folder: Option<&str>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE feeds SET folder = ?2 WHERE id = ?1",
-            params![feed_id, folder_name(folder)],
-        )?;
+    /// Replace a feed's tags. Names are tidied with [`tag_name`]; tags left
+    /// without feeds are removed.
+    pub fn set_feed_tags(&self, feed_id: i64, tags: &[String]) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM feed_tags WHERE feed_id = ?1", [feed_id])?;
+        for name in tags.iter().filter_map(|t| tag_name(t)) {
+            tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
+                 SELECT ?1, id FROM tags WHERE name = ?2",
+                params![feed_id, name],
+            )?;
+        }
+        prune_tags(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Move every feed in folder `old` to `new` (`None` or blank: no folder).
-    /// Renaming onto an existing folder merges the two. A collapsed folder
-    /// stays collapsed under its new name.
-    pub fn rename_folder(&self, old: &str, new: Option<&str>) -> Result<usize> {
-        let new = folder_name(new);
+    /// Rename tag `old` on every feed that has it; `None` or blank removes
+    /// it. Renaming onto an existing tag merges the two (keeping that tag's
+    /// collapsed state); otherwise the collapsed state carries over. Returns
+    /// how many feeds had the tag.
+    pub fn rename_tag(&self, old: &str, new: Option<&str>) -> Result<usize> {
         let tx = self.write_tx()?;
-        let n = tx.execute(
-            "UPDATE feeds SET folder = ?2 WHERE folder = ?1",
-            params![old, new],
+        let id = |name: &str| -> Result<Option<i64>> {
+            Ok(tx
+                .query_row("SELECT id FROM tags WHERE name = ?1", [name], |r| r.get(0))
+                .optional()?)
+        };
+        let Some(old_id) = id(old)? else {
+            return Ok(0);
+        };
+        let n: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM feed_tags WHERE tag_id = ?1",
+            [old_id],
+            |r| r.get(0),
         )?;
-        let was_collapsed = tx.execute("DELETE FROM collapsed_folders WHERE name = ?1", [old])? > 0;
-        if let (true, Some(new)) = (was_collapsed, new) {
-            tx.execute(
-                "INSERT OR IGNORE INTO collapsed_folders (name) VALUES (?1)",
-                [new],
-            )?;
+        match new.and_then(tag_name) {
+            None => {
+                tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
+            }
+            Some(new) => match id(&new)? {
+                Some(target) if target != old_id => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
+                         SELECT feed_id, ?2 FROM feed_tags WHERE tag_id = ?1",
+                        params![old_id, target],
+                    )?;
+                    tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
+                }
+                // Same tag (perhaps a change of case), or a new name.
+                _ => {
+                    tx.execute(
+                        "UPDATE tags SET name = ?2 WHERE id = ?1",
+                        params![old_id, new],
+                    )?;
+                }
+            },
         }
         tx.commit()?;
-        Ok(n)
+        Ok(usize::try_from(n).unwrap_or_default())
     }
 
-    /// Names of collapsed folders that still contain feeds.
-    pub fn collapsed_folders(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM collapsed_folders \
-             WHERE name IN (SELECT folder FROM feeds WHERE folder IS NOT NULL)",
-        )?;
+    /// Names of collapsed tags.
+    pub fn collapsed_tags(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM tags WHERE collapsed = 1")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_collapsed(&self, folder: &str, collapsed: bool) -> Result<()> {
-        let sql = if collapsed {
-            "INSERT OR IGNORE INTO collapsed_folders (name) VALUES (?1)"
-        } else {
-            "DELETE FROM collapsed_folders WHERE name = ?1"
-        };
-        self.conn.execute(sql, [folder])?;
+    pub fn set_collapsed(&self, tag: &str, collapsed: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tags SET collapsed = ?2 WHERE name = ?1",
+            params![tag, collapsed],
+        )?;
         Ok(())
     }
 
@@ -502,11 +585,13 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn entries_for_folder(&self, folder: &str) -> Result<Vec<Entry>> {
+    /// Entries of every feed with tag `tag`.
+    pub fn entries_for_tag(&self, tag: &str) -> Result<Vec<Entry>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{ENTRY_SELECT} WHERE f.folder = ?1 ORDER BY e.published DESC, e.id DESC"
+            "{ENTRY_SELECT} WHERE e.feed_id IN ({FEEDS_WITH_TAG}) \
+             ORDER BY e.published DESC, e.id DESC"
         ))?;
-        let rows = stmt.query_map([folder], entry_from_row)?;
+        let rows = stmt.query_map([tag], entry_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -580,11 +665,12 @@ impl Db {
         Ok(n)
     }
 
-    pub fn mark_folder_read(&self, folder: &str) -> Result<usize> {
+    pub fn mark_tag_read(&self, tag: &str) -> Result<usize> {
         let n = self.conn.execute(
-            "UPDATE entries SET read = 1 WHERE read = 0 \
-             AND feed_id IN (SELECT id FROM feeds WHERE folder = ?1)",
-            [folder],
+            &format!(
+                "UPDATE entries SET read = 1 WHERE read = 0 AND feed_id IN ({FEEDS_WITH_TAG})"
+            ),
+            [tag],
         )?;
         self.bump_counter(LIFETIME_READ, n as i64)?;
         Ok(n)
@@ -799,72 +885,124 @@ mod tests {
         assert_eq!(version, MIGRATIONS.len() as i64);
     }
 
+    fn tags_of(db: &Db, id: i64) -> Vec<String> {
+        db.feed(id).unwrap().unwrap().tags
+    }
+
     #[test]
-    fn folders() {
+    fn feed_tags() {
         let mut db = Db::open_in_memory().unwrap();
         let a = db.add_feed("a", "A").unwrap();
         let b = db.add_feed("b", "B").unwrap();
-        let c = db.add_feed("c", "C").unwrap();
-        db.set_folder(a.id, Some(" Tech ")).unwrap();
-        db.set_folder(b.id, Some("News")).unwrap();
-        db.set_folder(c.id, Some("  ")).unwrap();
-        let order: Vec<_> = db
-            .feeds()
-            .unwrap()
-            .into_iter()
-            .map(|f| (f.title, f.folder))
-            .collect();
+        let tags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        db.set_feed_tags(a.id, &tags(&[" #Tech ", "rust", "RUST", " "]))
+            .unwrap();
+        db.set_feed_tags(b.id, &tags(&["tech", "News"])).unwrap();
         assert_eq!(
-            order,
-            vec![
-                ("C".into(), None),
-                ("B".into(), Some("News".into())),
-                ("A".into(), Some("Tech".into())),
-            ],
-            "unfiled first, then by folder; names trimmed, blank is none"
+            tags_of(&db, a.id),
+            vec!["rust", "Tech"],
+            "tidied, case-insensitive, sorted"
+        );
+        assert_eq!(
+            tags_of(&db, b.id),
+            vec!["News", "Tech"],
+            "one Tech tag, first spelling wins"
         );
 
         db.insert_entries(a.id, &[entry("1"), entry("2")]).unwrap();
         db.insert_entries(b.id, &[entry("3")]).unwrap();
-        assert_eq!(db.entries_for_folder("Tech").unwrap().len(), 2);
-        assert_eq!(db.mark_folder_read("Tech").unwrap(), 2);
+        assert_eq!(db.entries_for_tag("TECH").unwrap().len(), 3);
+        assert_eq!(db.entries_for_tag("rust").unwrap().len(), 2);
+        assert_eq!(db.mark_tag_read("rust").unwrap(), 2);
         let s = db.stats().unwrap();
         assert_eq!((s.unread, s.lifetime_read), (1, 2));
 
-        assert_eq!(db.rename_folder("Tech", Some("News")).unwrap(), 1);
-        assert_eq!(db.entries_for_folder("News").unwrap().len(), 3, "merged");
-        db.rename_folder("News", Some("")).unwrap();
-        assert!(db.feeds().unwrap().iter().all(|f| f.folder.is_none()));
+        // Replacing tags drops the ones no feed uses.
+        db.set_feed_tags(a.id, &tags(&["Tech"])).unwrap();
+        assert!(db.entries_for_tag("rust").unwrap().is_empty());
+        assert_eq!(db.rename_tag("rust", Some("x")).unwrap(), 0, "gone");
     }
 
     #[test]
-    fn collapsed_folders() {
+    fn renaming_tags() {
         let db = Db::open_in_memory().unwrap();
         let a = db.add_feed("a", "A").unwrap();
-        db.set_folder(a.id, Some("Tech")).unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        db.set_feed_tags(a.id, &["Tech".into(), "News".into()])
+            .unwrap();
+        db.set_feed_tags(b.id, &["News".into()]).unwrap();
         db.set_collapsed("Tech", true).unwrap();
-        db.set_collapsed("Tech", true).unwrap();
-        db.set_collapsed("Gone", true).unwrap();
-        let names = |db: &Db| {
-            let mut v: Vec<_> = db.collapsed_folders().unwrap().into_iter().collect();
-            v.sort();
-            v
-        };
-        assert_eq!(
-            names(&db),
-            vec!["Tech"],
-            "folders without feeds are ignored"
+
+        assert_eq!(db.rename_tag("tech", Some("Rust")).unwrap(), 1);
+        assert_eq!(tags_of(&db, a.id), vec!["News", "Rust"]);
+        assert!(
+            db.collapsed_tags().unwrap().contains("Rust"),
+            "collapse carries over"
         );
 
-        db.rename_folder("Tech", Some("Rust")).unwrap();
-        assert_eq!(names(&db), vec!["Rust"], "rename keeps it collapsed");
-        db.rename_folder("Rust", None).unwrap();
-        assert!(names(&db).is_empty());
+        assert_eq!(db.rename_tag("Rust", Some("news")).unwrap(), 1, "merge");
+        assert_eq!(tags_of(&db, a.id), vec!["News"]);
+        assert!(
+            db.collapsed_tags().unwrap().is_empty(),
+            "merged into News's state"
+        );
 
-        db.set_folder(a.id, Some("Tech")).unwrap();
-        db.set_collapsed("Tech", true).unwrap();
-        db.set_collapsed("Tech", false).unwrap();
-        assert!(names(&db).is_empty());
+        db.rename_tag("News", Some("NEWS")).unwrap();
+        assert_eq!(tags_of(&db, b.id), vec!["NEWS"], "case change");
+
+        assert_eq!(
+            db.rename_tag("news", Some("  ")).unwrap(),
+            2,
+            "blank removes"
+        );
+        assert!(tags_of(&db, a.id).is_empty() && tags_of(&db, b.id).is_empty());
+    }
+
+    #[test]
+    fn deleting_the_last_feed_removes_its_tags() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        db.set_feed_tags(a.id, &["Solo".into()]).unwrap();
+        db.set_collapsed("Solo", true).unwrap();
+        db.delete_feed(a.id).unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        db.set_feed_tags(b.id, &["Solo".into()]).unwrap();
+        assert!(
+            db.collapsed_tags().unwrap().is_empty(),
+            "a fresh tag, not the old one"
+        );
+    }
+
+    #[test]
+    fn migrates_folders_to_tags() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..8] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        for (id, folder) in [
+            (1, Some("Tech")),
+            (2, Some("tech")),
+            (3, Some("News")),
+            (4, None),
+        ] {
+            conn.execute(
+                "INSERT INTO feeds (id, url, title, created_at, folder) VALUES (?1, ?1, ?1, '', ?2)",
+                params![id, folder],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO collapsed_folders (name) VALUES ('News')", [])
+            .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(tags_of(&db, 1), vec!["Tech"]);
+        assert_eq!(tags_of(&db, 2), vec!["Tech"], "case variants merge");
+        assert_eq!(tags_of(&db, 3), vec!["News"]);
+        assert!(tags_of(&db, 4).is_empty());
+        assert_eq!(
+            db.collapsed_tags().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["News"]
+        );
     }
 
     #[test]
@@ -924,22 +1062,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM deleted_entries", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
-    }
-
-    #[test]
-    fn folders_differing_in_case_stay_grouped() {
-        let db = Db::open_in_memory().unwrap();
-        for (url, title, folder) in [("1", "a", "Tech"), ("2", "b", "tech"), ("3", "c", "Tech")] {
-            let f = db.add_feed(url, title).unwrap();
-            db.set_folder(f.id, Some(folder)).unwrap();
-        }
-        let folders: Vec<_> = db
-            .feeds()
-            .unwrap()
-            .into_iter()
-            .filter_map(|f| f.folder)
-            .collect();
-        assert_eq!(folders, vec!["Tech", "Tech", "tech"]);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! OPML import and export, the standard format for moving subscriptions
 //! between feed readers.
 //!
-//! Folders are outlines without an `xmlUrl`. dear has one level of folders,
-//! so feeds in nested folders take the innermost folder's name.
+//! Folders are outlines without an `xmlUrl`. dear has tags instead: a feed
+//! gets a tag for every folder it is nested in, plus any in its `category`
+//! attribute (`"/News,/Tech/Rust"`). On export each feed is nested under its
+//! first tag, with all of its tags in `category`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use quick_xml::escape::escape;
@@ -12,7 +14,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::db::Db;
-use crate::model::Feed;
+use crate::model::{Feed, parse_tags};
 
 /// A subscription read from an OPML file.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,12 +22,12 @@ pub struct Outline {
     pub url: String,
     /// Empty if the file gave no title.
     pub title: String,
-    /// Innermost enclosing folder outline, if any.
-    pub folder: Option<String>,
+    /// Enclosing folder names, outermost first, then `category` tags.
+    pub tags: Vec<String>,
 }
 
 /// Read every outline that has an `xmlUrl` from an OPML document. Outlines
-/// without one are folders; feeds inside them get the innermost folder's name.
+/// without one are folders; their names become tags of the feeds inside.
 pub fn parse(xml: &str) -> Result<Vec<Outline>> {
     let mut reader = Reader::from_str(xml);
     let mut seen_root = false;
@@ -62,11 +64,18 @@ pub fn parse(xml: &str) -> Result<Vec<Outline>> {
         let attrs = attrs(&el)?;
         let folder_entry = match attrs.url {
             Some(url) => {
-                let folder = open.iter().rev().flatten().next().cloned();
+                // Category paths like "/Tech/Rust": every segment is a tag.
+                let categories = attrs.category.split(['/', ',']);
+                let all: Vec<&str> = open
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .chain(categories)
+                    .collect();
                 outlines.push(Outline {
                     url,
                     title: attrs.name,
-                    folder,
+                    tags: parse_tags(&all.join(",")),
                 });
                 None
             }
@@ -87,10 +96,12 @@ struct Attrs {
     url: Option<String>,
     /// `title`, falling back to `text`; may be empty.
     name: String,
+    /// The `category` attribute; may be empty.
+    category: String,
 }
 
 fn attrs(el: &BytesStart<'_>) -> Result<Attrs> {
-    let (mut url, mut title, mut text) = (None, None, None);
+    let (mut url, mut title, mut text, mut category) = (None, None, None, String::new());
     for attr in el.attributes() {
         let attr = attr?;
         let value = attr
@@ -106,16 +117,20 @@ fn attrs(el: &BytesStart<'_>) -> Result<Attrs> {
             title = Some(value);
         } else if key.eq_ignore_ascii_case("text") {
             text = Some(value);
+        } else if key.eq_ignore_ascii_case("category") {
+            category = value;
         }
     }
     Ok(Attrs {
         url: url.filter(|u| !u.is_empty()),
         name: title.filter(|t| !t.is_empty()).or(text).unwrap_or_default(),
+        category,
     })
 }
 
-/// Render feeds as an OPML 2.0 document, nesting feeds under folder outlines.
-/// Expects feeds grouped by folder, as `Db::feeds` returns them.
+/// Render feeds as an OPML 2.0 document. Untagged feeds come first; the rest
+/// are nested under a folder outline for their first tag, and carry all their
+/// tags in `category` so dear (and other readers that support it) keep them.
 pub fn write(feeds: &[Feed]) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -123,31 +138,42 @@ pub fn write(feeds: &[Feed]) -> String {
          <head><title>dear subscriptions</title></head>\n  \
          <body>\n",
     );
-    let mut current: Option<&str> = None;
+    let mut groups: BTreeMap<String, (&str, Vec<&Feed>)> = BTreeMap::new();
     for f in feeds {
-        let folder = f.folder.as_deref();
-        if folder != current {
-            if current.is_some() {
-                out.push_str("    </outline>\n");
-            }
-            if let Some(name) = folder {
-                let name = escape(name);
-                out.push_str(&format!("    <outline text=\"{name}\" title=\"{name}\">\n"));
-            }
-            current = folder;
+        match f.tags.first() {
+            None => out.push_str(&outline(f, "    ")),
+            Some(tag) => groups
+                .entry(tag.to_lowercase())
+                .or_insert_with(|| (tag, Vec::new()))
+                .1
+                .push(f),
         }
-        let indent = if folder.is_some() { "      " } else { "    " };
-        let title = escape(f.title.as_str());
-        let url = escape(f.url.as_str());
-        out.push_str(&format!(
-            "{indent}<outline type=\"rss\" text=\"{title}\" title=\"{title}\" xmlUrl=\"{url}\"/>\n"
-        ));
     }
-    if current.is_some() {
+    for (tag, members) in groups.into_values() {
+        let name = escape(tag);
+        out.push_str(&format!("    <outline text=\"{name}\" title=\"{name}\">\n"));
+        for f in members {
+            out.push_str(&outline(f, "      "));
+        }
         out.push_str("    </outline>\n");
     }
     out.push_str("  </body>\n</opml>\n");
     out
+}
+
+/// One feed `<outline>` line.
+fn outline(f: &Feed, indent: &str) -> String {
+    let title = escape(f.title.as_str());
+    let url = escape(f.url.as_str());
+    let category = if f.tags.is_empty() {
+        String::new()
+    } else {
+        let paths: Vec<String> = f.tags.iter().map(|t| format!("/{t}")).collect();
+        format!(" category=\"{}\"", escape(paths.join(",").as_str()))
+    };
+    format!(
+        "{indent}<outline type=\"rss\" text=\"{title}\" title=\"{title}\" xmlUrl=\"{url}\"{category}/>\n"
+    )
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -165,7 +191,7 @@ pub fn import(db: &Db, xml: &str) -> Result<ImportSummary> {
     for o in parse(xml)? {
         if known.insert(o.url.clone()) {
             let feed = db.add_feed(&o.url, &o.title)?;
-            db.set_folder(feed.id, o.folder.as_deref())?;
+            db.set_feed_tags(feed.id, &o.tags)?;
             summary.added.push(db.feed(feed.id)?.unwrap_or(feed));
         } else {
             summary.skipped += 1;
@@ -211,27 +237,28 @@ mod tests {
     }
 
     #[test]
-    fn nested_folders_use_innermost() {
+    fn nested_folders_and_categories_become_tags() {
         let xml = r#"<opml><body>
             <outline text="Outer">
-              <outline text="Inner"><outline xmlUrl="u1"/></outline>
-              <outline xmlUrl="u2"/>
+              <outline text="Inner"><outline xmlUrl="u1" category="/News,/Tech/Rust"/></outline>
+              <outline xmlUrl="u2" category="outer"/>
             </outline>
             <outline text="Feed with children" xmlUrl="u3"><outline xmlUrl="u4"/></outline>
           </body></opml>"#;
-        let folders: Vec<_> = parse(xml)
+        let tags: Vec<_> = parse(xml)
             .unwrap()
             .into_iter()
-            .map(|o| (o.url, o.folder))
+            .map(|o| (o.url, o.tags.join("|")))
             .collect();
         assert_eq!(
-            folders,
+            tags,
             vec![
-                ("u1".into(), Some("Inner".into())),
-                ("u2".into(), Some("Outer".into())),
-                ("u3".into(), None),
-                ("u4".into(), None),
-            ]
+                ("u1".into(), "Outer|Inner|News|Tech|Rust".into()),
+                ("u2".into(), "Outer".into(),),
+                ("u3".into(), String::new()),
+                ("u4".into(), String::new()),
+            ],
+            "every enclosing folder and category segment, without duplicates"
         );
     }
 
@@ -262,19 +289,21 @@ mod tests {
             .unwrap();
         let a = db.add_feed("https://a.example/rss", "").unwrap();
         let c = db.add_feed("https://c.example/rss", "C").unwrap();
-        db.set_folder(a.id, Some("Tech & <Stuff>")).unwrap();
-        db.set_folder(c.id, Some("Tech & <Stuff>")).unwrap();
+        db.set_feed_tags(a.id, &["Tech & <Stuff>".into(), "news".into()])
+            .unwrap();
+        db.set_feed_tags(c.id, &["Tech & <Stuff>".into()]).unwrap();
         let xml = write(&db.feeds().unwrap());
+        assert_eq!(xml.matches("xmlUrl").count(), 3, "each feed once: {xml}");
 
         let other = Db::open_in_memory().unwrap();
         import(&other, &xml).unwrap();
-        let urls_titles = |db: &Db| -> Vec<(String, String, Option<String>)> {
+        let feeds = |db: &Db| -> Vec<(String, String, Vec<String>)> {
             db.feeds()
                 .unwrap()
                 .into_iter()
-                .map(|f| (f.url, f.title, f.folder))
+                .map(|f| (f.url, f.title, f.tags))
                 .collect()
         };
-        assert_eq!(urls_titles(&db), urls_titles(&other));
+        assert_eq!(feeds(&db), feeds(&other));
     }
 }

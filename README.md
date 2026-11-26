@@ -6,7 +6,7 @@ A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by S
 
 ```sh
 cargo run                                  # start the TUI
-cargo run -- add https://blog.rust-lang.org/feed.xml --folder Rust
+cargo run -- add https://blog.rust-lang.org/feed.xml --tag Rust --tag news
 cargo run -- list | refresh | stats | plugins | keys | paths | remove <id>
 cargo run -- cleanup [--days N]            # delete old read entries now
 cargo run -- import subscriptions.opml     # OPML from another reader
@@ -26,8 +26,8 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `h`, `←`, `Esc`         | back                          |
 | `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
 | `a` / `e` / `d`         | add / edit / delete feed      |
-| `e` on a folder         | rename folder (empty removes) |
-| `z` / `Z`               | collapse / expand folder / all |
+| `e` on a tag            | rename tag (empty removes)    |
+| `z` / `Z`               | collapse / expand tag / all   |
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
@@ -92,7 +92,7 @@ ones dimmed. `x` archives the selected entry (in the reader it archives and
 returns to the list); `X` archives everything the current list shows, after a
 confirmation, so `/` filter first to archive just the matches. Archiving marks
 an entry read, and marking it unread (`m`) puts it back in the inbox. Archived
-entries (`✓`) stay in their feed's list, folder and search, where `x`
+entries (`✓`) stay in their feed's list, tag and search, where `x`
 un-archives them.
 
 ## Cleaning up old entries
@@ -105,15 +105,22 @@ still lists one doesn't bring it back as unread. Cleanup runs when the TUI
 starts, hourly while it is open, after `dear refresh`, and on demand with
 `dear cleanup`. The lifetime read count is kept.
 
-## Folders
+## Tags
 
-Each feed can be in one folder, set with the Folder field when adding or
-editing a feed. The Feeds tab groups feeds under folder rows: open a folder to
-read all its feeds together, and `r` / `M` on a folder refresh / mark read all
-of them. `z` collapses or expands a folder (also from one of its feeds) and `Z`
-does all of them; collapsed folders are remembered. OPML import and export keep
-folders; with nested OPML folders, a feed
-goes in the innermost one.
+A feed can have any number of tags, set in the Tags field (comma-separated)
+when adding or editing a feed, or with `dear add --tag NAME` (repeatable).
+Tag names ignore case and a leading `#`.
+
+The Feeds tab lists untagged feeds first, then each tag as a row with its
+feeds under it; a feed with several tags appears under each. Open a tag to
+read all its feeds together; `r` / `M` on a tag refresh / mark read all of
+them, and `e` renames it (an empty name removes it; renaming onto another tag
+merges them). `z` collapses or expands a tag (also from one of its feeds) and
+`Z` does all of them; collapsed tags are remembered. `/` matches tag names too.
+
+OPML import turns folders into tags (a feed nested in several folders gets
+each of them) and reads the `category` attribute; export nests each feed under
+its first tag and lists all its tags in `category`.
 
 ## Plugins
 

@@ -7,8 +7,8 @@ pub struct Feed {
     pub id: i64,
     pub url: String,
     pub title: String,
-    /// Folder name; `None` if the feed is not in a folder.
-    pub folder: Option<String>,
+    /// Tag names, sorted case-insensitively.
+    pub tags: Vec<String>,
     pub last_fetched: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     /// HTTP validators from the last successful fetch, sent back so the
@@ -72,4 +72,37 @@ pub struct Stats {
     pub inbox: i64,
     /// Lifetime number of times an entry was marked read (never decreases).
     pub lifetime_read: i64,
+}
+
+/// Tidy a tag name: trimmed, without a leading `#`, and with commas (which
+/// separate tags) turned into spaces. `None` if nothing is left.
+pub fn tag_name(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_start_matches('#').trim().replace(',', " ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Split a comma-separated list of tags, tidying each and dropping
+/// duplicates (ignoring case), in order.
+pub fn parse_tags(list: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for name in list.split(',').filter_map(tag_name) {
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            tags.push(name);
+        }
+    }
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_lists() {
+        assert_eq!(
+            parse_tags(" rust, #Tech,, rust ,RUST, news "),
+            vec!["rust", "Tech", "news"]
+        );
+        assert_eq!(tag_name("  #  "), None);
+    }
 }

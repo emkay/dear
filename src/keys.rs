@@ -32,7 +32,7 @@ pub enum Action {
     /// Next / previous entry from the reader; plain down / up in lists.
     NextEntry,
     PrevEntry,
-    /// Next unread entry (from the reader or a list), or next feed / folder
+    /// Next unread entry (from the reader or a list), or next feed / tag
     /// with unread entries in the feed list.
     NextUnread,
     Back,
@@ -51,7 +51,7 @@ pub enum Action {
     /// Archive / un-archive the entry, or archive every entry in the list.
     ToggleArchive,
     ArchiveAll,
-    /// Collapse / expand the folder under the cursor, or every folder.
+    /// Collapse / expand the tag under the cursor, or every tag.
     ToggleFold,
     ToggleFoldAll,
     MarkAllRead,
