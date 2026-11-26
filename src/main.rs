@@ -2,14 +2,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use dear::app::App;
-use dear::config::Config;
+use dear::config::{Config, MAX_DAYS, days_before};
 use dear::db::Db;
 use dear::feed::HttpFetcher;
+use dear::feed::clean_line;
 use dear::plugin::{self, Registry};
 use dear::refresh::refresh_feed;
 
@@ -130,10 +131,20 @@ fn main() -> Result<()> {
         }
         Some(Command::List) => {
             for s in db.feed_summaries()? {
-                let folder = s.feed.folder.map(|f| format!("[{f}] ")).unwrap_or_default();
+                // Titles, URLs and folders can come from feeds or OPML files:
+                // strip control characters before printing them.
+                let folder = s
+                    .feed
+                    .folder
+                    .map(|f| format!("[{}] ", clean_line(&f)))
+                    .unwrap_or_default();
                 println!(
                     "{:>4}  {:>4}/{:<4}  {folder}{}  <{}>",
-                    s.feed.id, s.unread, s.total, s.feed.title, s.feed.url
+                    s.feed.id,
+                    s.unread,
+                    s.total,
+                    clean_line(&s.feed.title),
+                    clean_line(&s.feed.url)
                 );
             }
         }
@@ -144,8 +155,12 @@ fn main() -> Result<()> {
         Some(Command::Refresh) => {
             for feed in db.feeds()? {
                 match refresh_feed(&mut db, &fetcher, &plugins, &feed) {
-                    Ok(n) => println!("{}: {n} new", feed.title),
-                    Err(e) => eprintln!("{}: {e:#}", feed.title),
+                    Ok(n) => println!("{}: {n} new", clean_line(&feed.title)),
+                    Err(e) => eprintln!(
+                        "{}: {}",
+                        clean_line(&feed.title),
+                        clean_line(&format!("{e:#}"))
+                    ),
                 }
             }
             if let Some(cutoff) = config.general.delete_read_before(Utc::now()) {
@@ -156,9 +171,16 @@ fn main() -> Result<()> {
             }
         }
         Some(Command::Cleanup { days }) => {
-            let days = days.unwrap_or(config.general.delete_read_after_days);
-            let cutoff = dear::config::days_before(Utc::now(), days)
-                .context("no retention set: pass --days N or set general.delete_read_after_days")?;
+            let days = match days {
+                Some(0) => bail!("--days must be at least 1"),
+                Some(d) if d > MAX_DAYS => bail!("--days must be at most {MAX_DAYS}"),
+                Some(d) => d,
+                None if config.general.delete_read_after_days == 0 => {
+                    bail!("cleanup is off: pass --days N or set general.delete_read_after_days")
+                }
+                None => config.general.delete_read_after_days,
+            };
+            let cutoff = days_before(Utc::now(), days).context("--days is out of range")?;
             println!(
                 "cleaned up {} old read entries",
                 db.delete_old_read(cutoff)?

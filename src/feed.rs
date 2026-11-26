@@ -48,13 +48,28 @@ impl Fetcher for HttpFetcher {
     }
 }
 
+/// Make untrusted single-line text safe to store and print: control
+/// characters (including terminal escape sequences' ESC) are removed, and
+/// line breaks and tabs become spaces.
+pub fn clean_line(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.trim().to_string()
+}
+
 pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
     let feed = feed_rs::parser::parse(bytes).context("parsing feed")?;
     let entries = feed
         .entries
         .into_iter()
         .map(|e| {
-            let link = e.links.first().map(|l| l.href.clone());
+            let link = e.links.first().map(|l| clean_line(&l.href));
             let content = e
                 .content
                 .and_then(|c| c.body)
@@ -68,11 +83,14 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
                 },
                 title: e
                     .title
-                    .map(|t| t.content.trim().to_string())
+                    .map(|t| clean_line(&t.content))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| "(untitled)".into()),
                 link,
-                author: e.authors.first().and_then(|a| a.name.clone()),
+                author: e
+                    .authors
+                    .first()
+                    .and_then(|a| a.name.as_deref().map(clean_line)),
                 published: e.published.or(e.updated),
                 content,
             }
@@ -81,7 +99,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed> {
     Ok(ParsedFeed {
         title: feed
             .title
-            .map(|t| t.content.trim().to_string())
+            .map(|t| clean_line(&t.content))
             .filter(|t| !t.is_empty()),
         entries,
     })
@@ -135,6 +153,21 @@ mod tests {
         let f = parse(atom.as_bytes()).unwrap();
         assert_eq!(f.entries[0].guid, "urn:a");
         assert_eq!(f.entries[0].content, "<i>x</i>");
+    }
+
+    #[test]
+    fn strips_control_characters() {
+        assert_eq!(clean_line("a\x1b]0;pwned\x07b\n c\t"), "a]0;pwnedb  c");
+        let rss = "<rss version=\"2.0\"><channel><title>T&#x1b;[2J</title>\
+            <item><title>x&#x1b;[31my</title><link>https://e/&#x7;1</link>\
+            <author>a&#x9;b</author></item></channel></rss>";
+        let f = parse(rss.as_bytes()).unwrap();
+        assert_eq!(f.title.as_deref(), Some("T[2J"));
+        let e = &f.entries[0];
+        assert_eq!(e.title, "x[31my");
+        // feed-rs percent-encodes links; either way no control characters remain.
+        assert!(!e.link.as_deref().unwrap().contains(char::is_control));
+        assert_eq!(e.author.as_deref(), Some("a b"));
     }
 
     #[test]

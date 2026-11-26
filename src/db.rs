@@ -51,11 +51,18 @@ ALTER TABLE feeds ADD COLUMN folder TEXT;
     r#"
 CREATE TABLE collapsed_folders (name TEXT PRIMARY KEY);
 "#,
-    // 5: when each entry was last present in its feed, so cleanup only
-    // deletes entries the feed no longer lists (and so won't re-add as new).
-    // NULL for entries from before this migration: not seen since.
+    // 5: superseded by 6 (tracked when entries were last listed by their feed)
     r#"
 ALTER TABLE entries ADD COLUMN last_seen TEXT;
+"#,
+    // 6: remember deleted entries so a refresh never re-adds them as unread
+    r#"
+CREATE TABLE deleted_entries (
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid    TEXT NOT NULL,
+    PRIMARY KEY (feed_id, guid)
+) WITHOUT ROWID;
+ALTER TABLE entries DROP COLUMN last_seen;
 "#,
 ];
 
@@ -78,8 +85,11 @@ fn folder_name(folder: Option<&str>) -> Option<&str> {
 }
 
 /// Unfiled feeds first, then by folder, then by title.
-const FEED_ORDER: &str =
-    "ORDER BY f.folder IS NOT NULL, f.folder COLLATE NOCASE, f.title COLLATE NOCASE";
+/// The case-sensitive `f.folder` tiebreak keeps folders whose names differ
+/// only in case ("Tech", "tech") contiguous, as `feed_rows` and OPML export
+/// expect.
+const FEED_ORDER: &str = "ORDER BY f.folder IS NOT NULL, f.folder COLLATE NOCASE, f.folder, \
+     f.title COLLATE NOCASE";
 
 fn ts(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339()
@@ -302,43 +312,32 @@ impl Db {
     // ---- entries ---------------------------------------------------------
 
     /// Insert entries not already stored (matched by guid) and return how
-    /// many were new. Existing entries keep their content and read state but
-    /// are marked as seen in this fetch.
+    /// many were new. Existing entries, including their read state, are left
+    /// untouched, and entries removed by cleanup are not re-added.
     pub fn insert_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<usize> {
-        self.insert_entries_at(feed_id, entries, Utc::now())
-    }
-
-    fn insert_entries_at(
-        &mut self,
-        feed_id: i64,
-        entries: &[NewEntry],
-        now: DateTime<Utc>,
-    ) -> Result<usize> {
-        let now = ts(&now);
         let tx = self.conn.transaction()?;
         let mut inserted = 0;
         {
-            let mut seen =
-                tx.prepare("UPDATE entries SET last_seen = ?3 WHERE feed_id = ?1 AND guid = ?2")?;
-            let mut insert = tx.prepare(
+            let mut stmt = tx.prepare(
                 "INSERT INTO entries \
-                   (feed_id, guid, title, link, author, published, content, fetched_at, last_seen) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                   (feed_id, guid, title, link, author, published, content, fetched_at) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
+                 WHERE NOT EXISTS \
+                   (SELECT 1 FROM deleted_entries WHERE feed_id = ?1 AND guid = ?2) \
+                 ON CONFLICT (feed_id, guid) DO NOTHING",
             )?;
+            let now = ts(&Utc::now());
             for e in entries {
-                // Also covers a guid repeated within one fetch.
-                if seen.execute(params![feed_id, e.guid, now])? == 0 {
-                    inserted += insert.execute(params![
-                        feed_id,
-                        e.guid,
-                        e.title,
-                        e.link,
-                        e.author,
-                        e.published.as_ref().map(ts),
-                        e.content,
-                        now,
-                    ])?;
-                }
+                inserted += stmt.execute(params![
+                    feed_id,
+                    e.guid,
+                    e.title,
+                    e.link,
+                    e.author,
+                    e.published.as_ref().map(ts),
+                    e.content,
+                    now,
+                ])?;
             }
         }
         tx.commit()?;
@@ -346,18 +345,22 @@ impl Db {
     }
 
     /// Delete read, unstarred entries older than `cutoff` (by publish date,
-    /// or fetch date if unknown) that their feed's latest successful fetch
-    /// no longer listed. Entries still in a feed are kept, since deleting
-    /// them would bring them back as unread on the next refresh.
+    /// or fetch date if unknown). Their guids are remembered so that feeds
+    /// still listing them don't bring them back as unread.
     pub fn delete_old_read(&self, cutoff: DateTime<Utc>) -> Result<usize> {
-        Ok(self.conn.execute(
-            "DELETE FROM entries \
-             WHERE read = 1 AND starred = 0 \
-               AND COALESCE(published, fetched_at) < ?1 \
-               AND COALESCE(last_seen, '') < \
-                   (SELECT MAX(e2.last_seen) FROM entries e2 WHERE e2.feed_id = entries.feed_id)",
-            [ts(&cutoff)],
-        )?)
+        const OLD_READ: &str = "read = 1 AND starred = 0 AND COALESCE(published, fetched_at) < ?1";
+        let cutoff = ts(&cutoff);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO deleted_entries (feed_id, guid) \
+                 SELECT feed_id, guid FROM entries WHERE {OLD_READ}"
+            ),
+            [&cutoff],
+        )?;
+        let n = tx.execute(&format!("DELETE FROM entries WHERE {OLD_READ}"), [&cutoff])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
@@ -719,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_deletes_only_old_read_entries_gone_from_feed() {
+    fn cleanup_deletes_old_read_entries_for_good() {
         let mut db = Db::open_in_memory().unwrap();
         let f = db.add_feed("u", "t").unwrap();
         let now = Utc::now();
@@ -727,83 +730,63 @@ mod tests {
             published: Some(now - TimeDelta::days(100)),
             ..entry(guid)
         };
-        let all = [
-            old("gone-read"),
-            old("gone-unread"),
-            old("gone-starred"),
-            old("kept"),
-            entry("new"),
-        ];
-        db.insert_entries_at(f.id, &all, now - TimeDelta::days(2))
-            .unwrap();
+        let all = [old("read"), old("unread"), old("starred"), entry("recent")];
+        db.insert_entries(f.id, &all).unwrap();
         for e in db.unread_entries().unwrap() {
-            if e.guid != "gone-unread" {
+            if e.guid != "unread" {
                 db.set_read(e.id, true).unwrap();
             }
-            if e.guid == "gone-starred" {
+            if e.guid == "starred" {
                 db.set_starred(e.id, true).unwrap();
             }
         }
         let cutoff = now - TimeDelta::days(30);
-        assert_eq!(
-            db.delete_old_read(cutoff).unwrap(),
-            0,
-            "everything still in the feed"
-        );
-
-        // The next fetch only lists "kept" and "new".
-        let n = db
-            .insert_entries_at(f.id, &[old("kept"), entry("new"), entry("new")], now)
-            .unwrap();
-        assert_eq!(n, 0, "nothing new; duplicate guids in one fetch are fine");
         assert_eq!(db.delete_old_read(cutoff).unwrap(), 1);
-        let mut left: Vec<_> = db
-            .entries_for_feed(f.id)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.guid)
-            .collect();
-        left.sort();
-        assert_eq!(left, vec!["gone-starred", "gone-unread", "kept", "new"]);
+        assert_eq!(db.delete_old_read(cutoff).unwrap(), 0);
+        let guids = |db: &Db| {
+            let mut v: Vec<_> = db
+                .entries_for_feed(f.id)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.guid)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(guids(&db), vec!["recent", "starred", "unread"]);
         assert_eq!(
             db.stats().unwrap().lifetime_read,
-            4,
+            3,
             "lifetime count survives"
         );
 
-        // A recent read entry that left the feed is kept until it is old.
-        db.insert_entries_at(f.id, &[old("kept")], now + TimeDelta::seconds(1))
+        // The feed still lists the deleted entry: it must not come back.
+        assert_eq!(db.insert_entries(f.id, &all).unwrap(), 0);
+        assert_eq!(guids(&db), vec!["recent", "starred", "unread"]);
+
+        // Deleting the feed forgets its deleted entries too.
+        db.delete_feed(f.id).unwrap();
+        let left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM deleted_entries", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(db.delete_old_read(cutoff).unwrap(), 0);
+        assert_eq!(left, 0);
     }
 
     #[test]
-    fn cleanup_waits_for_a_fetch_after_upgrading() {
-        let mut db = Db::open_in_memory().unwrap();
-        let f = db.add_feed("u", "t").unwrap();
-        let old = NewEntry {
-            published: Some(Utc::now() - TimeDelta::days(100)),
-            ..entry("a")
-        };
-        db.insert_entries(f.id, &[old]).unwrap();
-        let id = db.unread_entries().unwrap()[0].id;
-        db.set_read(id, true).unwrap();
-        // As if from before migration 5: never seen by a tracked fetch.
-        db.conn
-            .execute("UPDATE entries SET last_seen = NULL", [])
-            .unwrap();
-        let cutoff = Utc::now() - TimeDelta::days(30);
-        assert_eq!(
-            db.delete_old_read(cutoff).unwrap(),
-            0,
-            "unknown until the feed is fetched"
-        );
-        db.insert_entries(f.id, &[entry("b")]).unwrap();
-        assert_eq!(
-            db.delete_old_read(cutoff).unwrap(),
-            1,
-            "a fetch without it means it's gone"
-        );
+    fn folders_differing_in_case_stay_grouped() {
+        let db = Db::open_in_memory().unwrap();
+        for (url, title, folder) in [("1", "a", "Tech"), ("2", "b", "tech"), ("3", "c", "Tech")] {
+            let f = db.add_feed(url, title).unwrap();
+            db.set_folder(f.id, Some(folder)).unwrap();
+        }
+        let folders: Vec<_> = db
+            .feeds()
+            .unwrap()
+            .into_iter()
+            .filter_map(|f| f.folder)
+            .collect();
+        assert_eq!(folders, vec!["Tech", "Tech", "tech"]);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -34,9 +34,9 @@ pub struct General {
     pub refresh_interval_mins: u64,
     /// HTTP timeout in seconds when fetching feeds.
     pub timeout_secs: u64,
-    /// Delete read entries older than this many days once their feed no
-    /// longer lists them. Starred and unread entries are never deleted.
-    /// `0` keeps everything.
+    /// Delete read entries older than this many days. Starred and unread
+    /// entries are never deleted, and deleted ones are not re-added by later
+    /// refreshes. `0` keeps everything.
     pub delete_read_after_days: u64,
 }
 
@@ -46,6 +46,9 @@ impl General {
         days_before(now, self.delete_read_after_days)
     }
 }
+
+/// Upper bound for day counts in the config (100 years).
+pub const MAX_DAYS: u64 = 36_500;
 
 /// `now` minus `days`, or `None` when `days` is 0 or out of range.
 pub fn days_before(now: DateTime<Utc>, days: u64) -> Option<DateTime<Utc>> {
@@ -118,7 +121,15 @@ impl Config {
     }
 
     pub fn parse(s: &str) -> Result<Self> {
-        Ok(toml::from_str(s)?)
+        let config: Self = toml::from_str(s)?;
+        let g = &config.general;
+        if g.delete_read_after_days > MAX_DAYS {
+            bail!("general.delete_read_after_days must be at most {MAX_DAYS}");
+        }
+        if g.refresh_interval_mins > MAX_DAYS * 24 * 60 {
+            bail!("general.refresh_interval_mins is too large");
+        }
+        Ok(config)
     }
 
     pub fn database_path(&self) -> Result<PathBuf> {
@@ -172,6 +183,13 @@ mod tests {
         g.delete_read_after_days = 30;
         assert_eq!(g.delete_read_before(now), Some(now - TimeDelta::days(30)));
         assert_eq!(days_before(now, u64::MAX), None);
+    }
+
+    #[test]
+    fn rejects_out_of_range_durations() {
+        assert!(Config::parse("[general]\ndelete_read_after_days = 36500").is_ok());
+        assert!(Config::parse("[general]\ndelete_read_after_days = 36501").is_err());
+        assert!(Config::parse("[general]\nrefresh_interval_mins = 99999999999").is_err());
     }
 
     #[test]

@@ -474,7 +474,13 @@ fn draw_help(frame: &mut Frame, app: &App) {
             first.join(" / ")
         }
     };
-    let rows: Vec<(String, &str)> = HELP.iter().map(|(a, desc)| (keys(a), *desc)).collect();
+    let rows: Vec<(String, &str)> = HELP
+        .iter()
+        .map(|(a, desc)| {
+            let k = keys(a);
+            (if k.is_empty() { "(unbound)".into() } else { k }, *desc)
+        })
+        .collect();
     let key_width = rows
         .iter()
         .map(|(k, _)| k.chars().count())
@@ -483,7 +489,6 @@ fn draw_help(frame: &mut Frame, app: &App) {
     let lines: Vec<Line> = rows
         .iter()
         .map(|(k, desc)| {
-            let k = if k.is_empty() { "(unbound)" } else { k };
             Line::from(vec![
                 Span::styled(format!(" {k:>key_width$}  "), Style::new().yellow()),
                 Span::raw(*desc),

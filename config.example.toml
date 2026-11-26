@@ -8,8 +8,8 @@ refresh_on_start = true
 # Refresh feeds older than this many minutes while the TUI is open; 0 = off.
 refresh_interval_mins = 30
 timeout_secs = 20
-# Delete read entries older than this many days once their feed no longer
-# lists them. Starred and unread entries are never deleted. 0 = keep all.
+# Delete read entries older than this many days. Starred and unread entries
+# are never deleted, and deleted ones never come back as unread. 0 = keep all.
 delete_read_after_days = 90
 
 [ui]

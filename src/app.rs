@@ -147,6 +147,17 @@ fn edit_line(s: &mut String, key: KeyEvent) {
     }
 }
 
+/// Whether `link` is an http(s) URL, the only kind safe to pass to the
+/// system's URL opener.
+fn is_web_url(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    ["http://", "https://"].iter().any(|scheme| {
+        lower
+            .strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
 /// Case-insensitive substring match against any of `fields`.
 /// `query` must already be lowercase.
 fn matches(query: &str, fields: &[&str]) -> bool {
@@ -708,7 +719,11 @@ impl App {
                 }
             }
             Action::OpenLink => match self.current_entry().and_then(|e| e.link.clone()) {
-                Some(link) => self.open_request = Some(link),
+                // Links come from untrusted feeds: only hand web URLs to the
+                // system opener, never file:// or anything it could treat as
+                // an option or app.
+                Some(link) if is_web_url(&link) => self.open_request = Some(link),
+                Some(_) => self.status = Some("refusing to open non-web link".into()),
                 None => self.status = Some("entry has no link".into()),
             },
             // Filtering or searching from the reader would lose its place
@@ -1425,7 +1440,6 @@ mod tests {
         let (mut app, feed) = app_with_feed();
         app.handle_key(key('2'));
         app.handle_key(key('M'));
-        // A later fetch no longer lists either (read) sample post.
         let later = "<rss version=\"2.0\"><channel><title>t</title>\
             <item><guid>other</guid><title>Other</title></item></channel></rss>";
         app.apply_fetch(&feed, parse(later.as_bytes())).unwrap();
@@ -1447,6 +1461,38 @@ mod tests {
         let left: Vec<_> = app.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(left, vec!["Other"], "list reloaded; unread entry kept");
         assert!(app.status.as_deref().unwrap().contains("cleaned up 2"));
+
+        // Refreshing a feed that still lists them doesn't bring them back.
+        app.apply_fetch(&feed, parse(SAMPLE_RSS.as_bytes()))
+            .unwrap();
+        assert_eq!(app.entries.len(), 1);
+    }
+
+    #[test]
+    fn only_web_links_are_opened() {
+        for ok in ["https://example.com/a", "HTTP://x"] {
+            assert!(is_web_url(ok), "{ok}");
+        }
+        for bad in [
+            "file:///Applications/Calculator.app",
+            "-a Calculator",
+            "javascript:alert(1)",
+            "https://",
+            "ftp://x",
+            "",
+        ] {
+            assert!(!is_web_url(bad), "{bad}");
+        }
+        let (mut app, feed) = app_with_feed();
+        let evil = "<rss version=\"2.0\"><channel><title>t</title><item><guid>e</guid>\
+            <title>Evil</title><pubDate>Mon, 02 Nov 2099 10:00:00 GMT</pubDate>\
+            <link>file:///etc/passwd</link></item></channel></rss>";
+        app.apply_fetch(&feed, parse(evil.as_bytes())).unwrap();
+        assert_eq!(app.entries[0].title, "Evil");
+        app.selected = 0;
+        app.handle_key(key('o'));
+        assert_eq!(app.open_request, None);
+        assert_eq!(app.status.as_deref(), Some("refusing to open non-web link"));
     }
 
     #[test]

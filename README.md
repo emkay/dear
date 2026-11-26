@@ -64,11 +64,11 @@ forms are fixed. The footer and `?` help show the configured keys.
 ## Cleaning up old entries
 
 Set `general.delete_read_after_days` (off by default) to delete read entries
-older than that many days. Starred and unread entries are never deleted, and
-neither are entries the feed still lists, which would otherwise come back as
-unread on the next refresh. Cleanup runs when the TUI starts, hourly while it
-is open, after `dear refresh`, and on demand with `dear cleanup`. The lifetime
-read count is kept.
+older than that many days. Starred and unread entries are never deleted. dear
+remembers which entries it deleted (just the feed and guid), so a feed that
+still lists one doesn't bring it back as unread. Cleanup runs when the TUI
+starts, hourly while it is open, after `dear refresh`, and on demand with
+`dear cleanup`. The lifetime read count is kept.
 
 ## Folders
 
