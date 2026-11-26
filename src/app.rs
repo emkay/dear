@@ -24,6 +24,8 @@ pub enum View {
     Starred,
     /// Entries of one feed.
     Entries { feed_id: i64 },
+    /// Entries of every feed in a folder.
+    Folder { name: String },
     /// A single entry.
     Reader { entry_id: i64 },
     /// Entries from all feeds matching a search.
@@ -34,6 +36,66 @@ pub enum View {
 pub enum Field {
     Url,
     Title,
+    Folder,
+}
+
+impl Field {
+    fn next(self) -> Self {
+        match self {
+            Field::Url => Field::Title,
+            Field::Title => Field::Folder,
+            Field::Folder => Field::Url,
+        }
+    }
+
+    fn prev(self) -> Self {
+        self.next().next()
+    }
+}
+
+/// A row in the feed list: a folder header or a feed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeedRow {
+    Folder {
+        name: String,
+        unread: i64,
+        total: i64,
+    },
+    Feed(FeedSummary),
+}
+
+/// Identifies a list row across reloads, so the cursor can follow it.
+#[derive(Debug, Clone, PartialEq)]
+enum Key {
+    /// An entry, or a feed in the feed list.
+    Id(i64),
+    Folder(String),
+}
+
+/// Group feeds (already sorted unfiled-first, then by folder) under folder
+/// header rows.
+fn feed_rows(feeds: &[FeedSummary]) -> Vec<FeedRow> {
+    let mut rows = Vec::new();
+    let mut current: Option<&str> = None;
+    for s in feeds {
+        let folder = s.feed.folder.as_deref();
+        if let Some(name) = folder
+            && current != Some(name)
+        {
+            let members = feeds
+                .iter()
+                .filter(|f| f.feed.folder.as_deref() == Some(name));
+            let (unread, total) = members.fold((0, 0), |(u, t), f| (u + f.unread, t + f.total));
+            rows.push(FeedRow::Folder {
+                name: name.to_string(),
+                unread,
+                total,
+            });
+        }
+        current = folder;
+        rows.push(FeedRow::Feed(s.clone()));
+    }
+    rows
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +104,7 @@ pub struct FeedForm {
     pub editing: Option<i64>,
     pub url: String,
     pub title: String,
+    pub folder: String,
     pub focus: Field,
 }
 
@@ -58,6 +121,11 @@ pub enum Mode {
     Filter,
     /// Typing a query for a search across all entries.
     Search(String),
+    /// Renaming folder `old`; an empty name takes its feeds out of the folder.
+    RenameFolder {
+        old: String,
+        name: String,
+    },
 }
 
 /// Keyboard actions, decoupled from the physical keys.
@@ -170,6 +238,8 @@ pub struct App {
     /// to a different list, kept while reading.
     pub filter: String,
     pub feeds: Vec<FeedSummary>,
+    /// `feeds` grouped by folder, as shown in the feed list.
+    pub rows: Vec<FeedRow>,
     pub entries: Vec<Entry>,
     pub stats: Stats,
     pub reader: Option<Reader>,
@@ -198,6 +268,7 @@ impl App {
             selected: 0,
             filter: String::new(),
             feeds: Vec::new(),
+            rows: Vec::new(),
             entries: Vec::new(),
             stats: Stats::default(),
             reader: None,
@@ -217,23 +288,30 @@ impl App {
         self.stack.last().expect("view stack is never empty")
     }
 
-    /// Id of the selected row (feed id in the feed list, entry id otherwise).
-    fn selected_id(&self) -> Option<i64> {
+    /// Key of the selected row.
+    fn selected_key(&self) -> Option<Key> {
         match self.view() {
-            View::Feeds => self.feeds.get(self.selected).map(|s| s.feed.id),
-            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
-                self.entries.get(self.selected).map(|e| e.id)
-            }
+            View::Feeds => self.rows.get(self.selected).map(|r| match r {
+                FeedRow::Folder { name, .. } => Key::Folder(name.clone()),
+                FeedRow::Feed(s) => Key::Id(s.feed.id),
+            }),
+            View::Dashboard
+            | View::Starred
+            | View::Entries { .. }
+            | View::Folder { .. }
+            | View::Search { .. } => self.entries.get(self.selected).map(|e| Key::Id(e.id)),
             View::Reader { .. } => None,
         }
     }
 
     fn list_len(&self) -> usize {
         match self.view() {
-            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
-                self.entries.len()
-            }
-            View::Feeds => self.feeds.len(),
+            View::Dashboard
+            | View::Starred
+            | View::Entries { .. }
+            | View::Folder { .. }
+            | View::Search { .. } => self.entries.len(),
+            View::Feeds => self.rows.len(),
             // The reader steps through the list it was opened from.
             View::Reader { .. } => self.entries.len(),
         }
@@ -242,13 +320,13 @@ impl App {
     /// Reload the current view from the database, keeping the cursor on the
     /// same row even if rows were added or removed around it.
     pub fn reload(&mut self) -> Result<()> {
-        let keep = self.selected_id();
+        let keep = self.selected_key();
         self.load(keep)
     }
 
     /// Load the current view from the database and put the cursor on the row
-    /// with id `select` if it is present.
-    fn load(&mut self, select: Option<i64>) -> Result<()> {
+    /// `select` if it is present.
+    fn load(&mut self, select: Option<Key>) -> Result<()> {
         self.stats = self.db.stats()?;
         self.feeds = self.db.feed_summaries()?;
         match self.view().clone() {
@@ -256,6 +334,7 @@ impl App {
             View::Starred => self.entries = self.db.starred_entries()?,
             View::Feeds => {}
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
+            View::Folder { name } => self.entries = self.db.entries_for_folder(&name)?,
             View::Search { query } => self.entries = self.db.search_entries(&query)?,
             View::Reader { entry_id } => {
                 self.reader = self.db.entry(entry_id)?.map(|entry| Reader {
@@ -267,9 +346,10 @@ impl App {
         let q = self.filter.to_lowercase();
         if !q.is_empty() {
             match self.view() {
-                View::Feeds => self
-                    .feeds
-                    .retain(|s| matches(&q, &[&s.feed.title, &s.feed.url])),
+                View::Feeds => self.feeds.retain(|s| {
+                    let folder = s.feed.folder.as_deref().unwrap_or_default();
+                    matches(&q, &[&s.feed.title, &s.feed.url, folder])
+                }),
                 // The reader keeps the (already filtered) list it came from.
                 View::Reader { .. } => {}
                 _ => self.entries.retain(|e| {
@@ -278,9 +358,18 @@ impl App {
                 }),
             }
         }
-        let found = select.and_then(|id| match self.view() {
-            View::Feeds => self.feeds.iter().position(|s| s.feed.id == id),
-            _ => self.entries.iter().position(|e| e.id == id),
+        self.rows = feed_rows(&self.feeds);
+        let found = select.and_then(|key| match (self.view(), key) {
+            (View::Feeds, Key::Folder(name)) => self
+                .rows
+                .iter()
+                .position(|r| matches!(r, FeedRow::Folder { name: n, .. } if *n == name)),
+            (View::Feeds, Key::Id(id)) => self
+                .rows
+                .iter()
+                .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == id)),
+            (_, Key::Id(id)) => self.entries.iter().position(|e| e.id == id),
+            (_, Key::Folder(_)) => None,
         });
         if let Some(i) = found {
             self.selected = i;
@@ -301,9 +390,11 @@ impl App {
     pub fn current_entry(&self) -> Option<&Entry> {
         match self.view() {
             View::Reader { .. } => self.reader.as_ref().map(|r| &r.entry),
-            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
-                self.entries.get(self.selected)
-            }
+            View::Dashboard
+            | View::Starred
+            | View::Entries { .. }
+            | View::Folder { .. }
+            | View::Search { .. } => self.entries.get(self.selected),
             View::Feeds => None,
         }
     }
@@ -312,13 +403,36 @@ impl App {
     /// feed of the current entry list / entry.
     fn current_feed(&self) -> Option<Feed> {
         let id = match self.view() {
-            View::Feeds => return self.feeds.get(self.selected).map(|s| s.feed.clone()),
-            View::Entries { feed_id } => *feed_id,
-            View::Dashboard | View::Starred | View::Reader { .. } | View::Search { .. } => {
-                self.current_entry()?.feed_id
+            View::Feeds => {
+                return match self.rows.get(self.selected)? {
+                    FeedRow::Feed(s) => Some(s.feed.clone()),
+                    FeedRow::Folder { .. } => None,
+                };
             }
+            View::Entries { feed_id } => *feed_id,
+            View::Dashboard
+            | View::Starred
+            | View::Folder { .. }
+            | View::Reader { .. }
+            | View::Search { .. } => self.current_entry()?.feed_id,
         };
         self.db.feed(id).ok().flatten()
+    }
+
+    /// The folder header under the cursor in the feed list.
+    fn selected_folder_row(&self) -> Option<&str> {
+        match (self.view(), self.rows.get(self.selected)) {
+            (View::Feeds, Some(FeedRow::Folder { name, .. })) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The folder the user is "on": a folder row, or the open folder view.
+    fn current_folder(&self) -> Option<String> {
+        match self.view() {
+            View::Folder { name } => Some(name.clone()),
+            _ => self.selected_folder_row().map(str::to_string),
+        }
     }
 
     fn push(&mut self, view: View) -> Result<()> {
@@ -334,10 +448,14 @@ impl App {
         if self.stack.len() > 1 {
             // Put the cursor back on the item we came from.
             let came_from = match self.stack.pop() {
-                Some(View::Reader { entry_id }) => Some(entry_id),
+                Some(View::Reader { entry_id }) => Some(Key::Id(entry_id)),
                 Some(View::Entries { feed_id }) => {
                     self.filter.clear();
-                    Some(feed_id)
+                    Some(Key::Id(feed_id))
+                }
+                Some(View::Folder { name }) => {
+                    self.filter.clear();
+                    Some(Key::Folder(name))
                 }
                 _ => {
                     self.filter.clear();
@@ -400,6 +518,23 @@ impl App {
                 }
                 self.reload()?;
             }
+            Mode::RenameFolder { old, mut name } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    self.db.rename_folder(&old, Some(&name))?;
+                    let name = name.trim().to_string();
+                    self.status = Some(if name.is_empty() {
+                        format!("removed folder {old}")
+                    } else {
+                        format!("renamed {old} to {name}")
+                    });
+                    self.load((!name.is_empty()).then_some(Key::Folder(name)))?;
+                }
+                _ => {
+                    edit_line(&mut name, key);
+                    self.mode = Mode::RenameFolder { old, name };
+                }
+            },
             Mode::Search(mut query) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
@@ -426,6 +561,7 @@ impl App {
         let field = match form.focus {
             Field::Url => &mut form.url,
             Field::Title => &mut form.title,
+            Field::Folder => &mut form.folder,
         };
         match key.code {
             KeyCode::Esc => return Ok(()),
@@ -437,12 +573,8 @@ impl App {
                 }
                 return result;
             }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                form.focus = match form.focus {
-                    Field::Url => Field::Title,
-                    Field::Title => Field::Url,
-                }
-            }
+            KeyCode::Tab | KeyCode::Down => form.focus = form.focus.next(),
+            KeyCode::BackTab | KeyCode::Up => form.focus = form.focus.prev(),
             _ => edit_line(field, key),
         }
         self.mode = Mode::Form(form);
@@ -453,10 +585,12 @@ impl App {
         match form.editing {
             Some(id) => {
                 self.db.update_feed(id, &form.url, &form.title)?;
+                self.db.set_folder(id, Some(&form.folder))?;
                 self.status = Some("feed updated".into());
             }
             None => {
                 let feed = self.db.add_feed(&form.url, &form.title)?;
+                self.db.set_folder(feed.id, Some(&form.folder))?;
                 self.status = Some(format!("added {}", feed.title));
                 self.refresh_queue.push(feed);
             }
@@ -515,31 +649,48 @@ impl App {
                     editing: None,
                     url: String::new(),
                     title: String::new(),
+                    // Adding while on a folder puts the new feed in it.
+                    folder: self.current_folder().unwrap_or_default(),
                     focus: Field::Url,
                 })
             }
             Action::Edit => {
-                if let Some(feed) = self.current_feed() {
+                if let Some(name) = self.selected_folder_row() {
+                    self.mode = Mode::RenameFolder {
+                        old: name.to_string(),
+                        name: name.to_string(),
+                    };
+                } else if let Some(feed) = self.current_feed() {
                     self.mode = Mode::Form(FeedForm {
                         editing: Some(feed.id),
                         url: feed.url,
                         title: feed.title,
+                        folder: feed.folder.unwrap_or_default(),
                         focus: Field::Url,
                     });
                 }
             }
             Action::Delete => {
-                if let Some(feed) = self.current_feed() {
+                if self.selected_folder_row().is_some() {
+                    self.status = Some("to remove a folder, press e and clear its name".into());
+                } else if let Some(feed) = self.current_feed() {
                     self.mode = Mode::ConfirmDelete {
                         feed_id: feed.id,
                         title: feed.title,
                     };
                 }
             }
-            Action::Refresh => match self.current_feed() {
-                Some(feed) => self.refresh_queue.push(feed),
-                None => self.refresh_queue.extend(self.db.feeds()?),
-            },
+            Action::Refresh => {
+                if let Some(name) = self.current_folder() {
+                    let in_folder = self.db.feeds()?.into_iter();
+                    self.refresh_queue
+                        .extend(in_folder.filter(|f| f.folder.as_deref() == Some(&name)));
+                } else if let Some(feed) = self.current_feed() {
+                    self.refresh_queue.push(feed);
+                } else {
+                    self.refresh_queue.extend(self.db.feeds()?);
+                }
+            }
             Action::RefreshAll => self.refresh_queue.extend(self.db.feeds()?),
             Action::ToggleRead => {
                 if let Some(&Entry { id, read, .. }) = self.current_entry() {
@@ -557,7 +708,11 @@ impl App {
                 }
             }
             Action::MarkAllRead => {
-                if let Some(feed) = self.current_feed() {
+                if let Some(name) = self.current_folder() {
+                    let n = self.db.mark_folder_read(&name)?;
+                    self.status = Some(format!("marked {n} entries read in {name}"));
+                    self.reload()?;
+                } else if let Some(feed) = self.current_feed() {
                     let n = self.db.mark_feed_read(feed.id)?;
                     self.status = Some(format!("marked {n} entries read in {}", feed.title));
                     self.reload()?;
@@ -580,13 +735,19 @@ impl App {
     fn open(&mut self) -> Result<()> {
         match self.view() {
             View::Feeds => {
-                if let Some(s) = self.feeds.get(self.selected) {
-                    let feed_id = s.feed.id;
-                    self.selected = 0;
-                    self.push(View::Entries { feed_id })?;
-                }
+                let view = match self.rows.get(self.selected) {
+                    Some(FeedRow::Folder { name, .. }) => View::Folder { name: name.clone() },
+                    Some(FeedRow::Feed(s)) => View::Entries { feed_id: s.feed.id },
+                    None => return Ok(()),
+                };
+                self.selected = 0;
+                self.push(view)?;
             }
-            View::Dashboard | View::Starred | View::Entries { .. } | View::Search { .. } => {
+            View::Dashboard
+            | View::Starred
+            | View::Entries { .. }
+            | View::Folder { .. }
+            | View::Search { .. } => {
                 // `selected` keeps pointing into the list while reading, so
                 // next/previous can step through it.
                 if let Some(e) = self.entries.get(self.selected) {
@@ -898,7 +1059,7 @@ mod tests {
         assert_eq!(app.filter, "");
         app.handle_key(key('/'));
         type_str(&mut app, "example.com");
-        assert_eq!(app.feeds.len(), 1, "feeds match by URL");
+        assert_eq!(app.rows.len(), 1, "feeds match by URL");
         type_str(&mut app, "x");
         assert!(app.feeds.is_empty());
     }
@@ -969,6 +1130,154 @@ mod tests {
             &View::Dashboard,
             "Tab cycles back to the dashboard"
         );
+    }
+
+    /// Two feeds in folder "Tech", one unfiled; returns (app, unfiled, tech feeds).
+    fn app_with_folders() -> (App, Feed, [Feed; 2]) {
+        let (mut app, unfiled) = app_with_feed();
+        let a = app.db.add_feed("https://a.example/rss", "A").unwrap();
+        let b = app.db.add_feed("https://b.example/rss", "B").unwrap();
+        for f in [&a, &b] {
+            app.db.set_folder(f.id, Some("Tech")).unwrap();
+        }
+        let item = |g: &str| {
+            format!(
+                "<rss version=\"2.0\"><channel><title>x</title>\
+                 <item><guid>{g}</guid><title>{g}</title></item></channel></rss>"
+            )
+        };
+        app.apply_fetch(&a, parse(item("a1").as_bytes())).unwrap();
+        app.apply_fetch(&b, parse(item("b1").as_bytes())).unwrap();
+        app.handle_key(key('2'));
+        (app, unfiled, [a, b])
+    }
+
+    #[test]
+    fn feed_list_groups_by_folder() {
+        let (app, unfiled, [a, b]) = app_with_folders();
+        let ids = |r: &FeedRow| match r {
+            FeedRow::Folder {
+                name,
+                unread,
+                total,
+            } => format!("{name} {unread}/{total}"),
+            FeedRow::Feed(s) => s.feed.id.to_string(),
+        };
+        let rows: Vec<_> = app.rows.iter().map(ids).collect();
+        assert_eq!(
+            rows,
+            vec![
+                unfiled.id.to_string(),
+                "Tech 2/2".into(),
+                a.id.to_string(),
+                b.id.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn open_folder_and_act_on_it() {
+        let (mut app, _, _) = app_with_folders();
+        app.handle_key(key('j'));
+        app.handle_key(key('r'));
+        assert_eq!(
+            app.start_refreshes().len(),
+            2,
+            "r on a folder refreshes its feeds"
+        );
+
+        app.handle_key(key('l'));
+        assert_eq!(
+            app.view(),
+            &View::Folder {
+                name: "Tech".into()
+            }
+        );
+        assert_eq!(
+            app.entries.len(),
+            2,
+            "entries from every feed in the folder"
+        );
+        app.handle_key(key('M'));
+        assert!(app.entries.iter().all(|e| e.read));
+        assert_eq!(app.stats.unread, 2, "other feeds untouched");
+
+        app.handle_key(key('h'));
+        assert_eq!(app.view(), &View::Feeds);
+        assert!(
+            matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Tech"),
+            "cursor back on the folder row"
+        );
+        app.handle_key(key('d'));
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "folders aren't deleted with d"
+        );
+        assert_eq!(app.db.feeds().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn rename_and_remove_folder() {
+        let (mut app, _, _) = app_with_folders();
+        app.handle_key(key('j'));
+        app.handle_key(key('e'));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_u);
+        type_str(&mut app, "Rust");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(&app.rows[app.selected], FeedRow::Folder { name, .. } if name == "Rust"),
+            "cursor follows the renamed folder"
+        );
+
+        app.handle_key(key('e'));
+        app.handle_key(ctrl_u);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.rows.iter().all(|r| matches!(r, FeedRow::Feed(_))));
+        assert!(app.db.feeds().unwrap().iter().all(|f| f.folder.is_none()));
+    }
+
+    #[test]
+    fn form_sets_folder() {
+        let (mut app, _, [a, _]) = app_with_folders();
+        // Adding while on the folder row pre-fills the folder.
+        app.handle_key(key('j'));
+        app.handle_key(key('a'));
+        type_str(&mut app, "https://c.example/rss");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let c = app
+            .db
+            .feeds()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.title.contains("c.example"));
+        assert_eq!(c.unwrap().folder.as_deref(), Some("Tech"));
+
+        // Editing a feed: Shift-Tab from URL wraps to the folder field.
+        let row = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Feed(s) if s.feed.id == a.id))
+            .unwrap();
+        app.selected = row;
+        app.handle_key(key('e'));
+        app.handle_key(KeyEvent::from(KeyCode::BackTab));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_u);
+        type_str(&mut app, "News");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.db.feed(a.id).unwrap().unwrap().folder.as_deref(),
+            Some("News")
+        );
+    }
+
+    #[test]
+    fn filter_matches_folder_name() {
+        let (mut app, _, _) = app_with_folders();
+        app.handle_key(key('/'));
+        type_str(&mut app, "tech");
+        assert_eq!(app.rows.len(), 3, "folder header plus its two feeds");
     }
 
     #[test]

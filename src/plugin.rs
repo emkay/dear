@@ -218,6 +218,7 @@ mod tests {
             id: 1,
             url: String::new(),
             title: String::new(),
+            folder: None,
             last_fetched: None,
             last_error: None,
         };

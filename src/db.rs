@@ -42,6 +42,10 @@ CREATE TABLE counters (
 ALTER TABLE entries ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX entries_starred ON entries(starred) WHERE starred = 1;
 "#,
+    // 3: folders
+    r#"
+ALTER TABLE feeds ADD COLUMN folder TEXT;
+"#,
 ];
 
 pub struct Db {
@@ -57,6 +61,15 @@ fn title_or_url<'a>(title: &'a str, url: &'a str) -> &'a str {
     }
 }
 
+/// Normalise a folder name: blank means "no folder".
+fn folder_name(folder: Option<&str>) -> Option<&str> {
+    folder.map(str::trim).filter(|f| !f.is_empty())
+}
+
+/// Unfiled feeds first, then by folder, then by title.
+const FEED_ORDER: &str =
+    "ORDER BY f.folder IS NOT NULL, f.folder COLLATE NOCASE, f.title COLLATE NOCASE";
+
 fn ts(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339()
 }
@@ -71,6 +84,7 @@ fn feed_from_row(r: &Row<'_>) -> rusqlite::Result<Feed> {
         id: r.get("id")?,
         url: r.get("url")?,
         title: r.get("title")?,
+        folder: r.get("folder")?,
         last_fetched: parse_ts(r.get("last_fetched")?),
         last_error: r.get("last_error")?,
     })
@@ -192,19 +206,19 @@ impl Db {
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT * FROM feeds ORDER BY title COLLATE NOCASE")?;
+            .prepare(&format!("SELECT * FROM feeds f {FEED_ORDER}"))?;
         let rows = stmt.query_map([], feed_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn feed_summaries(&self) -> Result<Vec<FeedSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT f.*, \
                COALESCE(SUM(CASE WHEN e.read = 0 THEN 1 ELSE 0 END), 0) AS unread, \
                COUNT(e.id) AS total \
              FROM feeds f LEFT JOIN entries e ON e.feed_id = f.id \
-             GROUP BY f.id ORDER BY f.title COLLATE NOCASE",
-        )?;
+             GROUP BY f.id {FEED_ORDER}"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(FeedSummary {
                 feed: feed_from_row(r)?,
@@ -213,6 +227,23 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_folder(&self, feed_id: i64, folder: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE feeds SET folder = ?2 WHERE id = ?1",
+            params![feed_id, folder_name(folder)],
+        )?;
+        Ok(())
+    }
+
+    /// Move every feed in folder `old` to `new` (`None` or blank: no folder).
+    /// Renaming onto an existing folder merges the two.
+    pub fn rename_folder(&self, old: &str, new: Option<&str>) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE feeds SET folder = ?2 WHERE folder = ?1",
+            params![old, folder_name(new)],
+        )?)
     }
 
     pub fn record_fetch(&self, id: i64, title: Option<&str>, error: Option<&str>) -> Result<()> {
@@ -285,6 +316,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn entries_for_folder(&self, folder: &str) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ENTRY_SELECT} WHERE f.folder = ?1 ORDER BY e.published DESC, e.id DESC"
+        ))?;
+        let rows = stmt.query_map([folder], entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn starred_entries(&self) -> Result<Vec<Entry>> {
         let mut stmt = self.conn.prepare(&format!(
             "{ENTRY_SELECT} WHERE e.starred = 1 ORDER BY e.published DESC, e.id DESC"
@@ -331,6 +370,16 @@ impl Db {
         let n = self.conn.execute(
             "UPDATE entries SET read = 1 WHERE feed_id = ?1 AND read = 0",
             [feed_id],
+        )?;
+        self.bump_counter(LIFETIME_READ, n as i64)?;
+        Ok(n)
+    }
+
+    pub fn mark_folder_read(&self, folder: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE entries SET read = 1 WHERE read = 0 \
+             AND feed_id IN (SELECT id FROM feeds WHERE folder = ?1)",
+            [folder],
         )?;
         self.bump_counter(LIFETIME_READ, n as i64)?;
         Ok(n)
@@ -527,6 +576,44 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn folders() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        let c = db.add_feed("c", "C").unwrap();
+        db.set_folder(a.id, Some(" Tech ")).unwrap();
+        db.set_folder(b.id, Some("News")).unwrap();
+        db.set_folder(c.id, Some("  ")).unwrap();
+        let order: Vec<_> = db
+            .feeds()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.title, f.folder))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("C".into(), None),
+                ("B".into(), Some("News".into())),
+                ("A".into(), Some("Tech".into())),
+            ],
+            "unfiled first, then by folder; names trimmed, blank is none"
+        );
+
+        db.insert_entries(a.id, &[entry("1"), entry("2")]).unwrap();
+        db.insert_entries(b.id, &[entry("3")]).unwrap();
+        assert_eq!(db.entries_for_folder("Tech").unwrap().len(), 2);
+        assert_eq!(db.mark_folder_read("Tech").unwrap(), 2);
+        let s = db.stats().unwrap();
+        assert_eq!((s.unread, s.lifetime_read), (1, 2));
+
+        assert_eq!(db.rename_folder("Tech", Some("News")).unwrap(), 1);
+        assert_eq!(db.entries_for_folder("News").unwrap().len(), 3, "merged");
+        db.rename_folder("News", Some("")).unwrap();
+        assert!(db.feeds().unwrap().iter().all(|f| f.folder.is_none()));
     }
 
     #[test]

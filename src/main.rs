@@ -32,6 +32,9 @@ enum Command {
         url: String,
         #[arg(long, short, default_value = "")]
         title: String,
+        /// Put the feed in this folder
+        #[arg(long, short)]
+        folder: Option<String>,
     },
     /// Subscribe to every feed in an OPML file (does not fetch them)
     Import { file: PathBuf },
@@ -82,8 +85,9 @@ fn main() -> Result<()> {
             let app = App::new(db, plugins, config)?;
             dear::tui::run(app, Arc::new(fetcher))?;
         }
-        Some(Command::Add { url, title }) => {
+        Some(Command::Add { url, title, folder }) => {
             let feed = db.add_feed(&url, &title)?;
+            db.set_folder(feed.id, folder.as_deref())?;
             println!("added feed {}", feed.id);
             let n = refresh_feed(&mut db, &fetcher, &plugins, &feed).context("fetching feed")?;
             println!("fetched {n} entries");
@@ -108,8 +112,9 @@ fn main() -> Result<()> {
         }
         Some(Command::List) => {
             for s in db.feed_summaries()? {
+                let folder = s.feed.folder.map(|f| format!("[{f}] ")).unwrap_or_default();
                 println!(
-                    "{:>4}  {:>4}/{:<4}  {}  <{}>",
+                    "{:>4}  {:>4}/{:<4}  {folder}{}  <{}>",
                     s.feed.id, s.unread, s.total, s.feed.title, s.feed.url
                 );
             }

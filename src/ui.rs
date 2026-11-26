@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
-use crate::app::{App, Field, Mode, View};
+use crate::app::{App, FeedRow, Field, Mode, View};
 use crate::model::Entry;
 
 const HIGHLIGHT: Style = Style::new()
@@ -28,6 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.view().clone() {
         View::Dashboard => draw_entries(frame, app, body, "Unread", true),
         View::Starred => draw_entries(frame, app, body, "Starred", true),
+        View::Folder { name } => draw_entries(frame, app, body, &name, true),
         View::Feeds => draw_feeds(frame, app, body),
         View::Entries { feed_id } => {
             let title = app
@@ -46,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
 
     match &app.mode {
-        Mode::Normal | Mode::Filter | Mode::Search(_) => {}
+        Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameFolder { .. } => {}
         Mode::Help => draw_help(frame),
         Mode::ConfirmDelete { title, .. } => {
             let area = centered(frame.area(), 50, 5);
@@ -61,7 +62,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
         Mode::Form(form) => {
-            let area = centered(frame.area(), 70, 8);
+            let area = centered(frame.area(), 70, 9);
             frame.render_widget(Clear, area);
             let title = if form.editing.is_some() {
                 " Edit feed "
@@ -71,8 +72,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let block = Block::bordered().title(title);
             let inner = block.inner(area);
             frame.render_widget(block, area);
-            let [url, name, hint] = Layout::vertical([
-                Constraint::Length(3),
+            let [url, name, folder, hint] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Length(2),
                 Constraint::Length(2),
                 Constraint::Length(1),
             ])
@@ -98,7 +100,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 name,
             );
             frame.render_widget(
-                Paragraph::new("Tab: switch field  Enter: save  Esc: cancel").dim(),
+                Paragraph::new(field("Folder", &form.folder, form.focus == Field::Folder)),
+                folder,
+            );
+            frame.render_widget(
+                Paragraph::new("Tab: next field  Enter: save  Esc: cancel  (folder optional)")
+                    .dim(),
                 hint,
             );
         }
@@ -143,6 +150,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let text = match (&app.mode, &app.status) {
         (Mode::Filter, _) => prompt("/", &app.filter),
         (Mode::Search(q), _) => prompt("search: ", q),
+        (Mode::RenameFolder { name, .. }, _) => prompt("rename folder (empty removes): ", name),
         (_, Some(s)) => Line::from(s.clone()).yellow(),
         (_, None) => Line::from(match app.view() {
             View::Dashboard => {
@@ -154,6 +162,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             View::Search { .. } => "j/k move  l open  h back  / filter  s new search  ? help",
             View::Starred => "j/k move  l open  f unstar  / filter  s search  ? help",
+            View::Folder { .. } => {
+                "j/k move  l open  h back  m toggle read  M mark folder read  ? help"
+            }
             View::Reader { .. } => {
                 "j/k scroll  J/K next/prev  h back  o open link  m toggle read  ? help"
             }
@@ -227,7 +238,7 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
 
 fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(list_title(app, "Feeds", app.feeds.len()));
-    if app.feeds.is_empty() {
+    if app.rows.is_empty() {
         let msg = if app.filter.is_empty() {
             "No feeds yet. Press a to add one."
         } else {
@@ -236,17 +247,37 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(msg).dim().block(block), area);
         return;
     }
+    let counts = |unread: i64, total: i64| {
+        [
+            Span::styled(format!("{unread:>5} "), Style::new().cyan().bold()),
+            Span::styled(format!("/{total:<5} "), Style::new().dim()),
+        ]
+    };
     let items: Vec<_> = app
-        .feeds
+        .rows
         .iter()
-        .map(|s| {
-            let mut spans = vec![
-                Span::styled(format!("{:>5} ", s.unread), Style::new().cyan().bold()),
-                Span::styled(format!("/{:<5} ", s.total), Style::new().dim()),
-                Span::raw(s.feed.title.clone()),
-            ];
-            if let Some(err) = &s.feed.last_error {
-                spans.push(Span::styled(format!("  ⚠ {err}"), Style::new().red()));
+        .map(|row| {
+            let mut spans = Vec::new();
+            match row {
+                FeedRow::Folder {
+                    name,
+                    unread,
+                    total,
+                } => {
+                    spans.extend(counts(*unread, *total));
+                    spans.push(Span::styled(
+                        format!("▸ {name}"),
+                        Style::new().bold().blue(),
+                    ));
+                }
+                FeedRow::Feed(s) => {
+                    spans.extend(counts(s.unread, s.total));
+                    let indent = if s.feed.folder.is_some() { "    " } else { "" };
+                    spans.push(Span::raw(format!("{indent}{}", s.feed.title)));
+                    if let Some(err) = &s.feed.last_error {
+                        spans.push(Span::styled(format!("  ⚠ {err}"), Style::new().red()));
+                    }
+                }
             }
             ListItem::new(Line::from(spans))
         })
@@ -326,7 +357,7 @@ fn draw_help(frame: &mut Frame) {
         ("h / ← / Esc", "back"),
         ("Tab, 1, 2, 3", "dashboard / feeds / starred"),
         ("a", "add feed"),
-        ("e", "edit feed"),
+        ("e", "edit feed / rename folder"),
         ("d", "delete feed"),
         ("r / R", "refresh feed / all"),
         ("m", "toggle read"),
@@ -422,6 +453,11 @@ mod tests {
         app.perform(crate::app::Action::GoFeeds).unwrap();
         let s = screen(&mut app);
         assert!(s.contains("Feeds (1)"), "{s}");
+
+        app.db.set_folder(feed.id, Some("Tech")).unwrap();
+        app.reload().unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("▸ Tech"), "{s}");
 
         app.perform(crate::app::Action::Filter).unwrap();
         app.filter = "nomatch".into();

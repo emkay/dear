@@ -6,7 +6,7 @@ A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by S
 
 ```sh
 cargo run                                  # start the TUI
-cargo run -- add https://blog.rust-lang.org/feed.xml
+cargo run -- add https://blog.rust-lang.org/feed.xml --folder Rust
 cargo run -- list | refresh | stats | plugins | paths | remove <id>
 cargo run -- import subscriptions.opml     # OPML from another reader
 cargo run -- export [file.opml]            # OPML to a file, or stdout
@@ -24,6 +24,7 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `h`, `←`, `Esc`         | back                          |
 | `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
 | `a` / `e` / `d`         | add / edit / delete feed      |
+| `e` on a folder         | rename folder (empty removes) |
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
@@ -40,6 +41,14 @@ dear looks for it.
 
 While the TUI is open, feeds not fetched for `general.refresh_interval_mins`
 (default 30) are refreshed automatically; set it to `0` to turn this off.
+
+## Folders
+
+Each feed can be in one folder, set with the Folder field when adding or
+editing a feed. The Feeds tab groups feeds under folder rows: open a folder to
+read all its feeds together, and `r` / `M` on a folder refresh / mark read all
+of them. OPML import and export keep folders; with nested OPML folders, a feed
+goes in the innermost one.
 
 ## Plugins
 

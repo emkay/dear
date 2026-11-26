@@ -1,8 +1,8 @@
 //! OPML import and export, the standard format for moving subscriptions
 //! between feed readers.
 //!
-//! Folders (nested `<outline>`s) are flattened on import since dear has no
-//! folders yet.
+//! Folders are outlines without an `xmlUrl`. dear has one level of folders,
+//! so feeds in nested folders take the innermost folder's name.
 
 use std::collections::HashSet;
 
@@ -20,19 +20,31 @@ pub struct Outline {
     pub url: String,
     /// Empty if the file gave no title.
     pub title: String,
+    /// Innermost enclosing folder outline, if any.
+    pub folder: Option<String>,
 }
 
-/// Read every outline that has an `xmlUrl` from an OPML document.
+/// Read every outline that has an `xmlUrl` from an OPML document. Outlines
+/// without one are folders; feeds inside them get the innermost folder's name.
 pub fn parse(xml: &str) -> Result<Vec<Outline>> {
     let mut reader = Reader::from_str(xml);
     let mut seen_root = false;
     let mut outlines = Vec::new();
+    // One entry per open <outline>: Some(name) for folders, None for feeds.
+    let mut open: Vec<Option<String>> = Vec::new();
     loop {
         let event = reader
             .read_event()
             .with_context(|| format!("invalid XML at byte {}", reader.buffer_position()))?;
-        let el = match event {
-            Event::Start(el) | Event::Empty(el) => el,
+        let (el, has_children) = match event {
+            Event::Start(el) => (el, true),
+            Event::Empty(el) => (el, false),
+            Event::End(el) => {
+                if el.local_name().as_ref().eq_ignore_ascii_case("outline") {
+                    open.pop();
+                }
+                continue;
+            }
             Event::Eof => break,
             _ => continue,
         };
@@ -42,10 +54,26 @@ pub fn parse(xml: &str) -> Result<Vec<Outline>> {
                 bail!("not an OPML file (root element is not <opml>)");
             }
             seen_root = true;
-        } else if name.as_ref().eq_ignore_ascii_case("outline")
-            && let Some(outline) = outline(&el)?
-        {
-            outlines.push(outline);
+            continue;
+        }
+        if !name.as_ref().eq_ignore_ascii_case("outline") {
+            continue;
+        }
+        let attrs = attrs(&el)?;
+        let folder_entry = match attrs.url {
+            Some(url) => {
+                let folder = open.iter().rev().flatten().next().cloned();
+                outlines.push(Outline {
+                    url,
+                    title: attrs.name,
+                    folder,
+                });
+                None
+            }
+            None => Some(attrs.name).filter(|n| !n.is_empty()),
+        };
+        if has_children {
+            open.push(folder_entry);
         }
     }
     if !seen_root {
@@ -54,8 +82,14 @@ pub fn parse(xml: &str) -> Result<Vec<Outline>> {
     Ok(outlines)
 }
 
-/// Convert an `<outline>` element, or `None` if it is a folder (no `xmlUrl`).
-fn outline(el: &BytesStart<'_>) -> Result<Option<Outline>> {
+struct Attrs {
+    /// Non-empty `xmlUrl`; `None` means the outline is a folder.
+    url: Option<String>,
+    /// `title`, falling back to `text`; may be empty.
+    name: String,
+}
+
+fn attrs(el: &BytesStart<'_>) -> Result<Attrs> {
     let (mut url, mut title, mut text) = (None, None, None);
     for attr in el.attributes() {
         let attr = attr?;
@@ -74,13 +108,14 @@ fn outline(el: &BytesStart<'_>) -> Result<Option<Outline>> {
             text = Some(value);
         }
     }
-    Ok(url.filter(|u| !u.is_empty()).map(|url| Outline {
-        url,
-        title: title.filter(|t| !t.is_empty()).or(text).unwrap_or_default(),
-    }))
+    Ok(Attrs {
+        url: url.filter(|u| !u.is_empty()),
+        name: title.filter(|t| !t.is_empty()).or(text).unwrap_or_default(),
+    })
 }
 
-/// Render feeds as an OPML 2.0 document.
+/// Render feeds as an OPML 2.0 document, nesting feeds under folder outlines.
+/// Expects feeds grouped by folder, as `Db::feeds` returns them.
 pub fn write(feeds: &[Feed]) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -88,12 +123,28 @@ pub fn write(feeds: &[Feed]) -> String {
          <head><title>dear subscriptions</title></head>\n  \
          <body>\n",
     );
+    let mut current: Option<&str> = None;
     for f in feeds {
+        let folder = f.folder.as_deref();
+        if folder != current {
+            if current.is_some() {
+                out.push_str("    </outline>\n");
+            }
+            if let Some(name) = folder {
+                let name = escape(name);
+                out.push_str(&format!("    <outline text=\"{name}\" title=\"{name}\">\n"));
+            }
+            current = folder;
+        }
+        let indent = if folder.is_some() { "      " } else { "    " };
         let title = escape(f.title.as_str());
         let url = escape(f.url.as_str());
         out.push_str(&format!(
-            "    <outline type=\"rss\" text=\"{title}\" title=\"{title}\" xmlUrl=\"{url}\"/>\n"
+            "{indent}<outline type=\"rss\" text=\"{title}\" title=\"{title}\" xmlUrl=\"{url}\"/>\n"
         ));
+    }
+    if current.is_some() {
+        out.push_str("    </outline>\n");
     }
     out.push_str("  </body>\n</opml>\n");
     out
@@ -113,7 +164,9 @@ pub fn import(db: &Db, xml: &str) -> Result<ImportSummary> {
     let mut summary = ImportSummary::default();
     for o in parse(xml)? {
         if known.insert(o.url.clone()) {
-            summary.added.push(db.add_feed(&o.url, &o.title)?);
+            let feed = db.add_feed(&o.url, &o.title)?;
+            db.set_folder(feed.id, o.folder.as_deref())?;
+            summary.added.push(db.feed(feed.id)?.unwrap_or(feed));
         } else {
             summary.skipped += 1;
         }
@@ -158,6 +211,31 @@ mod tests {
     }
 
     #[test]
+    fn nested_folders_use_innermost() {
+        let xml = r#"<opml><body>
+            <outline text="Outer">
+              <outline text="Inner"><outline xmlUrl="u1"/></outline>
+              <outline xmlUrl="u2"/>
+            </outline>
+            <outline text="Feed with children" xmlUrl="u3"><outline xmlUrl="u4"/></outline>
+          </body></opml>"#;
+        let folders: Vec<_> = parse(xml)
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.url, o.folder))
+            .collect();
+        assert_eq!(
+            folders,
+            vec![
+                ("u1".into(), Some("Inner".into())),
+                ("u2".into(), Some("Outer".into())),
+                ("u3".into(), None),
+                ("u4".into(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_non_opml() {
         assert!(parse("<rss><channel/></rss>").is_err());
         assert!(parse("").is_err());
@@ -182,16 +260,19 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         db.add_feed("https://b.example/rss?x=1&y=2", "Q & \"A\" <b>")
             .unwrap();
-        db.add_feed("https://a.example/rss", "").unwrap();
+        let a = db.add_feed("https://a.example/rss", "").unwrap();
+        let c = db.add_feed("https://c.example/rss", "C").unwrap();
+        db.set_folder(a.id, Some("Tech & <Stuff>")).unwrap();
+        db.set_folder(c.id, Some("Tech & <Stuff>")).unwrap();
         let xml = write(&db.feeds().unwrap());
 
         let other = Db::open_in_memory().unwrap();
         import(&other, &xml).unwrap();
-        let urls_titles = |db: &Db| -> Vec<(String, String)> {
+        let urls_titles = |db: &Db| -> Vec<(String, String, Option<String>)> {
             db.feeds()
                 .unwrap()
                 .into_iter()
-                .map(|f| (f.url, f.title))
+                .map(|f| (f.url, f.title, f.folder))
                 .collect()
         };
         assert_eq!(urls_titles(&db), urls_titles(&other));

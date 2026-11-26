@@ -7,6 +7,8 @@ pub struct Feed {
     pub id: i64,
     pub url: String,
     pub title: String,
+    /// Folder name; `None` if the feed is not in a folder.
+    pub folder: Option<String>,
     pub last_fetched: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
