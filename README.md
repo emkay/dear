@@ -71,6 +71,9 @@ forms are fixed. The footer and `?` help show the configured keys.
 SQLite's FTS5: every word must match, `"quoted words"` match as a phrase and
 `word*` as a prefix. Words are stemmed, so `running` finds `run`, and accents
 and case are ignored. Results are ranked by relevance, title matches first.
+When that finds nothing (e.g. Chinese or Japanese text, or part of a word
+like `script` in `JavaScript`), dear falls back to a plain substring search,
+which also sees the HTML.
 `/` still filters whatever list you're looking at.
 
 ## Fetching
@@ -162,8 +165,13 @@ them):
   OpenGraph `article:tag` / `article:section`, JSON-LD `keywords` /
   `articleSection`, and `<meta name="keywords">` (keyword lists over 15 are
   treated as SEO stuffing and ignored). Off by default, since it fetches one
-  page per new entry; pages go through the same pool as feeds, feeds first,
-  one request per host.
+  page per new entry. To stay polite and safe with links from untrusted
+  feeds: pages go through the same pool as feeds (feeds first, one request
+  per host); at most 20 per feed refresh, and none for a feed's first fetch
+  (its backlog); only the first 2 MB is read; redirects must stay on the
+  page's host; a host that answers 429 / 503 gets no more page requests that
+  round; and pages on private, loopback or link-local addresses are refused
+  (checked on the resolved IP) unless the feed itself lives on that host.
 
 Plugins implement `dear::plugin::Plugin`. Every hook has a no-op default:
 
@@ -176,7 +184,7 @@ pub trait Plugin: Send + Sync {
     fn suggest_tags(&self, feed: &Feed, entry: &NewEntry, out: &mut Vec<Suggestion>) {}
     /// Ask dear to fetch each new entry's page and pass it to `on_page`.
     fn wants_pages(&self) -> bool { false }
-    fn on_page(&self, entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {}
+    fn on_page(&self, url: &str, html: &str, out: &mut Vec<Suggestion>) {}
 }
 ```
 

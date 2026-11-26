@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use std::io::Read;
+
 use anyhow::{Context, Result, bail};
 
 use crate::model::NewEntry;
@@ -19,9 +21,24 @@ pub struct Request<'a> {
     pub url: &'a str,
     pub etag: Option<&'a str>,
     pub last_modified: Option<&'a str>,
-    /// `Accept` header instead of the feed types (e.g. for article pages).
-    pub accept: Option<&'a str>,
+    /// Set for an article page rather than a feed (see [`PagePolicy`]).
+    pub page: Option<PagePolicy>,
 }
+
+/// How an article page (a URL from an untrusted feed) is fetched: with an
+/// HTML `Accept`, only redirects within its own host, at most [`PAGE_MAX`]
+/// bytes (the rest is ignored), and never to a private, loopback or
+/// link-local address unless `allow_private` (the feed itself lives on that
+/// host). Otherwise a feed could make dear send requests into the user's
+/// network.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PagePolicy {
+    pub allow_private: bool,
+}
+
+/// How much of an article page is read; metadata lives in `<head>`.
+pub const PAGE_MAX: u64 = 2 * 1024 * 1024;
+const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5";
 
 /// The outcome of a fetch that reached the server. `B` is the body: raw bytes
 /// from a [`Fetcher`], or a [`ParsedFeed`] once parsed.
@@ -119,11 +136,13 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub struct HttpFetcher {
     agent: ureq::Agent,
+    /// Same, but refuses to connect to non-public addresses (for pages).
+    public_agent: ureq::Agent,
 }
 
 impl HttpFetcher {
     pub fn new(timeout: Duration) -> Self {
-        let agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .user_agent(user_agent())
             .accept(ACCEPT)
@@ -131,9 +150,79 @@ impl HttpFetcher {
             // 410, 429 and whether a redirect was permanent.
             .http_status_as_error(false)
             .max_redirects(0)
-            .build()
-            .into();
-        Self { agent }
+            .build();
+        let public_agent = ureq::Agent::with_parts(
+            config.clone(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicOnly(ureq::unversioned::resolver::DefaultResolver::default()),
+        );
+        Self {
+            agent: config.into(),
+            public_agent,
+        }
+    }
+}
+
+/// A resolver that drops non-public addresses, so the connection can only go
+/// to the public internet. Checking resolved addresses (not the URL) also
+/// covers hostnames pointing at private IPs and DNS rebinding, since ureq
+/// connects only to what the resolver returns. (ureq's resolver API is
+/// "unversioned"; Cargo.lock pins the version.)
+#[derive(Debug)]
+struct PublicOnly(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let all = self.0.resolve(uri, config, timeout)?;
+        let mut public = self.empty();
+        for addr in all.iter().filter(|a| is_public(a.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::Other(
+                format!("refusing to connect to a private address for {uri}").into(),
+            ));
+        }
+        Ok(public)
+    }
+}
+
+/// Whether `ip` is on the public internet (not loopback, private, link-local,
+/// carrier-grade NAT, multicast, documentation or otherwise reserved).
+pub fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b)) // carrier-grade NAT
+                || (a == 198 && (18..20).contains(&b)) // benchmarking
+                || a >= 240) // reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // unique local
+                || (first & 0xffc0) == 0xfe80 // link-local
+                || first == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
+        }
     }
 }
 
@@ -156,14 +245,26 @@ impl Fetcher for HttpFetcher {
     fn fetch(&self, request: &Request<'_>) -> Result<Response<Vec<u8>>> {
         let mut url = url::Url::parse(request.url)
             .with_context(|| format!("invalid feed URL {:?}", request.url))?;
+        let home = url.host_str().map(str::to_ascii_lowercase);
+        let agent = match request.page {
+            Some(PagePolicy {
+                allow_private: false,
+            }) => &self.public_agent,
+            _ => &self.agent,
+        };
         let mut permanent = true;
         for hop in 0..=MAX_REDIRECTS {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("refusing to fetch {url}: only http(s) is supported");
             }
-            let mut req = self.agent.get(url.as_str());
-            if let Some(accept) = request.accept {
-                req = req.header("Accept", accept);
+            // A page may not redirect to another host: the per-host limits
+            // apply to the host we queued it under.
+            if request.page.is_some() && url.host_str().map(str::to_ascii_lowercase) != home {
+                bail!("not following a page redirect to another host ({url})");
+            }
+            let mut req = agent.get(url.as_str());
+            if request.page.is_some() {
+                req = req.header("Accept", PAGE_ACCEPT);
             }
             // Validators belong to the stored URL, so only send them there.
             if hop == 0 {
@@ -186,12 +287,22 @@ impl Fetcher for HttpFetcher {
                 200..=299 => Status::Ok {
                     etag: header("etag"),
                     last_modified: header("last-modified"),
-                    body: resp
-                        .body_mut()
-                        .with_config()
-                        .limit(MAX_BODY)
-                        .read_to_vec()
-                        .with_context(|| format!("reading {url}"))?,
+                    body: if request.page.is_some() {
+                        // Only the start of a page matters; ignore the rest.
+                        let mut body = Vec::new();
+                        resp.body_mut()
+                            .as_reader()
+                            .take(PAGE_MAX)
+                            .read_to_end(&mut body)
+                            .with_context(|| format!("reading {url}"))?;
+                        body
+                    } else {
+                        resp.body_mut()
+                            .with_config()
+                            .limit(MAX_BODY)
+                            .read_to_vec()
+                            .with_context(|| format!("reading {url}"))?
+                    },
                 },
                 304 => Status::NotModified,
                 410 => Status::Gone,
@@ -239,11 +350,24 @@ pub fn clean_line(s: &str) -> String {
         .chars()
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() => None,
+            c if c.is_control() || is_invisible_format(c) => None,
             c => Some(c),
         })
         .collect();
     cleaned.trim().to_string()
+}
+
+/// Invisible formatting characters that can disguise text: bidirectional
+/// overrides and isolates (which can make "gpj.exe" display as "exe.jpg"),
+/// zero-width characters, and the byte-order mark.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}')
 }
 
 /// Parse a feed fetched from `url`. The URL resolves relative links and
@@ -253,8 +377,10 @@ pub fn clean_line(s: &str) -> String {
 /// term; hierarchical terms ("Tech/Rust") give their last part. Overlong or
 /// purely numeric values (ids, not names) are skipped.
 fn categories(cats: &[feed_rs::model::Category]) -> Vec<String> {
+    // A feed could send thousands; only the first few are useful tags.
     let names: Vec<String> = cats
         .iter()
+        .take(MAX_CATEGORIES * 2)
         .filter_map(|c| {
             let raw = c.label.as_deref().unwrap_or(&c.term);
             let last = raw.rsplit('/').find(|p| !p.trim().is_empty())?;
@@ -263,8 +389,13 @@ fn categories(cats: &[feed_rs::model::Category]) -> Vec<String> {
             (name.chars().count() <= 40 && !numeric).then_some(name)
         })
         .collect();
-    crate::model::parse_tags(&names.join(","))
+    let mut tags = crate::model::parse_tags(&names.join(","));
+    tags.truncate(MAX_CATEGORIES);
+    tags
 }
+
+/// Categories kept per entry.
+pub const MAX_CATEGORIES: usize = 20;
 
 pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
     // feed-rs rejects the whole feed if the base isn't an absolute URL.
@@ -457,6 +588,7 @@ mod tests {
             "/temp" => http("302 Found", "Location: /feed\r\n", ""),
             "/chain" => http("308 Permanent Redirect", "Location: /temp\r\n", ""),
             "/gone" => http("410 Gone", "", ""),
+            "/elsewhere" => http("302 Found", "Location: http://localhost:9/x\r\n", ""),
             "/busy" => http("429 Too Many Requests", "Retry-After: 120\r\n", ""),
             "/loop" => http("301 Moved Permanently", "Location: /loop\r\n", ""),
             "/file" => http(
@@ -505,17 +637,26 @@ mod tests {
             Status::NotModified
         );
 
-        let page_url = format!("{base}/feed");
-        fetcher
-            .fetch(&Request {
-                url: &page_url,
-                accept: Some("text/html"),
+        // Article pages: HTML Accept, private addresses refused unless
+        // allowed, and no redirects to another host.
+        let page = |path: &str, allow_private| {
+            let url = format!("{base}{path}");
+            fetcher.fetch(&Request {
+                url: &url,
+                page: Some(PagePolicy { allow_private }),
                 ..Request::default()
             })
-            .unwrap();
+        };
+        page("/feed", true).unwrap();
         let last = seen.lock().unwrap().last().unwrap().to_ascii_lowercase();
         assert!(last.contains("accept: text/html"), "{last}");
         assert!(!last.contains("application/rss+xml"), "{last}");
+        let before = seen.lock().unwrap().len();
+        let err = format!("{:#}", page("/feed", false).unwrap_err());
+        assert!(err.contains("private address"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), before, "no request was sent");
+        let err = format!("{:#}", page("/elsewhere", true).unwrap_err());
+        assert!(err.contains("another host"), "{err}");
 
         let moved = get("/moved", None).unwrap();
         assert_eq!(moved.url, format!("{base}/feed"));
@@ -542,6 +683,39 @@ mod tests {
         assert!(err("/error").contains("HTTP 500"), "{}", err("/error"));
         assert!(err("/loop").contains("too many redirects"));
         assert!(err("/file").contains("only http(s)"));
+    }
+
+    #[test]
+    fn public_addresses() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for public in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(is_public(ip(public)), "{public}");
+        }
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(ip(private)), "{private}");
+        }
+    }
+
+    #[test]
+    fn clean_line_strips_invisible_formatting() {
+        assert_eq!(clean_line("evil\u{202e}gpj.exe\u{200b}"), "evilgpj.exe");
     }
 
     #[test]

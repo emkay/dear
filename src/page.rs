@@ -13,6 +13,8 @@ use crate::model::parse_tags;
 pub const MAX_TAGS: usize = 5;
 /// A keyword list longer than this is SEO stuffing, not tags.
 const MAX_LIST: usize = 15;
+/// Largest JSON-LD block that is parsed.
+const MAX_JSON_LD: usize = 256 * 1024;
 
 static META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<meta\s[^>]*>").expect("valid"));
 static ATTR: LazyLock<Regex> = LazyLock::new(|| {
@@ -53,7 +55,12 @@ pub fn tags(html: &str) -> Vec<String> {
         }
     }
     let mut ld_keywords = Vec::new();
-    for script in LD_JSON.captures_iter(html) {
+    // Skip huge JSON-LD blocks: real metadata is small, and parsing a big one
+    // costs memory for nothing.
+    for script in LD_JSON
+        .captures_iter(html)
+        .filter(|c| c[1].len() <= MAX_JSON_LD)
+    {
         if let Ok(json) = serde_json::from_str::<Value>(script[1].trim()) {
             collect_ld(&json, &mut ld_keywords, &mut sections);
         }
@@ -118,16 +125,34 @@ fn collect_ld(v: &Value, keywords: &mut Vec<String>, sections: &mut Vec<String>)
     }
 }
 
-/// Decode the entities that show up in attribute values.
+static ENTITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,6});").expect("valid")
+});
+
+/// Decode HTML entities in one pass (so `&amp;lt;` stays `&lt;`): numeric
+/// ones and the common named ones; anything else is left as written.
 fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
+    ENTITY
+        .replace_all(s, |c: &regex::Captures<'_>| {
+            let e = &c[1];
+            let decoded = if let Some(hex) = e.strip_prefix("#x").or_else(|| e.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = e.strip_prefix('#') {
+                dec.parse().ok().and_then(char::from_u32)
+            } else {
+                match e {
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "nbsp" => Some(' '),
+                    _ => None,
+                }
+            };
+            decoded.map_or_else(|| c[0].to_string(), String::from)
+        })
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -151,6 +176,23 @@ mod tests {
             tags(html),
             vec!["Rust", "Async & Await", "tokio", "Programming", "Tech"]
         );
+    }
+
+    #[test]
+    fn entities_and_control_characters() {
+        let html = r#"<meta property="article:tag" content="Don&#8217;t Panic">
+            <meta property="article:tag" content="a &amp;lt; b">
+            <meta property="article:tag" content="&#x1b;[31mred&#7;">
+            <meta property="article:tag" content="&bogus; stays">"#;
+        assert_eq!(
+            tags(html),
+            vec!["Don\u{2019}t Panic", "a &lt; b", "[31mred", "&bogus; stays"]
+        );
+        let big = format!(
+            r#"<script type="application/ld+json">{{"keywords":"x","pad":"{}"}}</script>"#,
+            "y".repeat(MAX_JSON_LD)
+        );
+        assert!(tags(&big).is_empty(), "oversized JSON-LD skipped");
     }
 
     #[test]

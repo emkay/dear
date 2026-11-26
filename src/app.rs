@@ -2,6 +2,7 @@
 //! be unit tested.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -12,7 +13,9 @@ use crate::db::Db;
 use crate::feed::is_web_url;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
-use crate::model::{Entry, Feed, FeedSummary, Stats, TagSource, TagState, TagSummary, parse_tags};
+use crate::model::{
+    Entry, Feed, FeedSummary, Stats, Suggestion, TagSource, TagState, TagSummary, parse_tags,
+};
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult, PageJob};
 use crate::tagging::Tagger;
@@ -220,7 +223,8 @@ pub struct Reader {
 
 pub struct App {
     pub db: Db,
-    pub plugins: Registry,
+    /// Shared with the fetch workers, which run plugins on article pages.
+    pub plugins: Arc<Registry>,
     pub config: Config,
     pub keymap: Keymap,
     pub tagger: Tagger,
@@ -261,12 +265,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(db: Db, plugins: Registry, config: Config) -> Result<Self> {
+    pub fn new(db: Db, plugins: impl Into<Arc<Registry>>, config: Config) -> Result<Self> {
         let keymap = Keymap::new(&config.keys).context("invalid [keys] in config")?;
         let tagger = Tagger::new(&config.tags)?;
         let mut app = Self {
             db,
-            plugins,
+            plugins: plugins.into(),
             tagger,
             config,
             keymap,
@@ -1144,10 +1148,10 @@ impl App {
     }
 
     /// Store a fetched article page (see `refresh::store_page`), quietly.
-    pub fn apply_page(&mut self, job: &PageJob, result: Result<String>) -> Result<()> {
-        if refresh::store_page(&self.db, &self.plugins, job, result)? > 0
-            && !matches!(self.view(), View::Reader { .. })
-        {
+    /// (In the reader, a reload refreshes the open entry's tags and keeps
+    /// the scroll position.)
+    pub fn apply_page(&mut self, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<()> {
+        if refresh::store_page(&self.db, job, result)? > 0 {
             self.reload()?;
         }
         Ok(())

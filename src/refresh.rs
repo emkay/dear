@@ -10,37 +10,41 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use crate::db::Db;
-use crate::feed::{self, Fetcher, ParsedFeed, Request, Response, Status};
+use crate::feed::{self, Fetcher, PagePolicy, ParsedFeed, Request, Response, Status};
 use crate::keywords;
-use crate::model::Feed;
+use crate::model::{Feed, Suggestion};
 use crate::plugin::Registry;
 use crate::tagging::{Subject, Tagger};
 
 pub type FetchResult = Result<Response<ParsedFeed>>;
+
+/// Most article pages fetched for one feed refresh.
+pub const MAX_PAGES: usize = 20;
 
 /// An article page to fetch for a new entry (for plugins that want pages).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageJob {
     pub entry_id: i64,
     pub url: String,
+    /// The page is on the feed's own host, so it may be a private address
+    /// (a self-hosted feed); other pages must be on the public internet.
+    pub allow_private: bool,
 }
 
-enum Job {
+enum Kind {
     Feed(Feed),
     Page(PageJob),
 }
 
-impl Job {
-    fn url(&self) -> &str {
-        match self {
-            Job::Feed(f) => &f.url,
-            Job::Page(p) => &p.url,
-        }
-    }
+/// A queued job and the host it's counted against (computed once, so the
+/// scheduler doesn't re-parse every URL on every wakeup).
+struct Job {
+    host: String,
+    kind: Kind,
 }
 
 /// A finished job: exactly one per `spawn` / `spawn_page`.
@@ -49,10 +53,10 @@ pub enum Done {
         feed: Box<Feed>,
         result: FetchResult,
     },
-    /// The page's HTML.
+    /// Tags that plugins found on the page.
     Page {
         job: PageJob,
-        result: Result<String>,
+        result: Result<Vec<Suggestion>>,
     },
 }
 
@@ -80,8 +84,8 @@ impl Shared {
     }
 }
 
-/// The host a feed is fetched from, for the per-host limit.
-fn host(url: &str) -> String {
+/// The host a URL is fetched from, for the per-host limit.
+pub fn host(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -95,8 +99,14 @@ pub struct Refresher {
 
 impl Refresher {
     /// Start `workers` fetch threads, sending at most `per_host` requests
-    /// to any one host at a time (both at least one).
-    pub fn new(fetcher: Arc<dyn Fetcher>, workers: usize, per_host: usize) -> Self {
+    /// to any one host at a time (both at least one). `plugins` read the
+    /// article pages fetched for them.
+    pub fn new(
+        fetcher: Arc<dyn Fetcher>,
+        plugins: Arc<Registry>,
+        workers: usize,
+        per_host: usize,
+    ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             changed: Condvar::new(),
@@ -104,10 +114,15 @@ impl Refresher {
         });
         let (tx, rx) = channel();
         for i in 0..workers.max(1) {
-            let (shared, fetcher, tx) = (Arc::clone(&shared), Arc::clone(&fetcher), tx.clone());
+            let (shared, fetcher, plugins, tx) = (
+                Arc::clone(&shared),
+                Arc::clone(&fetcher),
+                Arc::clone(&plugins),
+                tx.clone(),
+            );
             thread::Builder::new()
                 .name(format!("dear-fetch-{i}"))
-                .spawn(move || worker(&shared, &*fetcher, &tx))
+                .spawn(move || worker(&shared, &*fetcher, &plugins, &tx))
                 .expect("spawning a fetch thread");
         }
         Self { shared, rx }
@@ -115,12 +130,19 @@ impl Refresher {
 
     /// Queue `feed` for fetching. Exactly one `Done` comes back for it.
     pub fn spawn(&self, feed: Feed) {
-        self.push(Job::Feed(feed));
+        self.push(Job {
+            host: host(&feed.url),
+            kind: Kind::Feed(feed),
+        });
     }
 
-    /// Queue an article page. Feeds always go first.
+    /// Queue an article page. Feeds always go first. Exactly one `Done`
+    /// comes back for it.
     pub fn spawn_page(&self, job: PageJob) {
-        self.push(Job::Page(job));
+        self.push(Job {
+            host: host(&job.url),
+            kind: Kind::Page(job),
+        });
     }
 
     fn push(&self, job: Job) {
@@ -155,16 +177,28 @@ fn next_job(
     busy: &HashMap<String, usize>,
     per_host: usize,
 ) -> Option<usize> {
-    let free = |j: &Job| busy.get(&host(j.url())).copied().unwrap_or(0) < per_host;
+    let free = |j: &Job| busy.get(&j.host).copied().unwrap_or(0) < per_host;
     pending
         .iter()
-        .position(|j| matches!(j, Job::Feed(_)) && free(j))
+        .position(|j| matches!(j.kind, Kind::Feed(_)) && free(j))
         .or_else(|| pending.iter().position(free))
 }
 
-fn worker(shared: &Shared, fetcher: &dyn Fetcher, tx: &Sender<Done>) {
+/// A page fetch the server throttled (429 / 503).
+#[derive(Debug)]
+struct Throttled;
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server asked us to slow down")
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sender<Done>) {
     loop {
-        let (job, host) = {
+        let job = {
             let mut queue = shared.lock();
             loop {
                 if queue.closed {
@@ -173,9 +207,8 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, tx: &Sender<Done>) {
                 let next = next_job(&queue.pending, &queue.busy_hosts, shared.per_host);
                 if let Some(i) = next {
                     let job = queue.pending.remove(i).expect("index from position");
-                    let host = host(job.url());
-                    *queue.busy_hosts.entry(host.clone()).or_default() += 1;
-                    break (job, host);
+                    *queue.busy_hosts.entry(job.host.clone()).or_default() += 1;
+                    break job;
                 }
                 queue = shared
                     .changed
@@ -183,18 +216,21 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, tx: &Sender<Done>) {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let done = match job {
-            Job::Feed(feed) => Done::Feed {
+        let host = job.host;
+        let mut done = vec![match job.kind {
+            Kind::Feed(feed) => Done::Feed {
                 result: catch_unwind(AssertUnwindSafe(|| fetch(fetcher, &feed)))
                     .unwrap_or_else(|_| Err(anyhow!("fetch panicked"))),
                 feed: Box::new(feed),
             },
-            Job::Page(job) => Done::Page {
-                result: catch_unwind(AssertUnwindSafe(|| fetch_page(fetcher, &job.url)))
+            Kind::Page(job) => Done::Page {
+                result: catch_unwind(AssertUnwindSafe(|| page_tags(fetcher, plugins, &job)))
                     .unwrap_or_else(|_| Err(anyhow!("fetch panicked"))),
                 job,
             },
-        };
+        }];
+        let throttled =
+            matches!(&done[0], Done::Page { result: Err(e), .. } if e.is::<Throttled>());
         {
             let mut queue = shared.lock();
             if let Some(n) = queue.busy_hosts.get_mut(&host) {
@@ -203,27 +239,49 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, tx: &Sender<Done>) {
                     queue.busy_hosts.remove(&host);
                 }
             }
+            // A host that throttles pages gets no more page requests from
+            // this batch; each dropped page still reports back.
+            if throttled {
+                let (drop, keep): (VecDeque<Job>, VecDeque<Job>) = queue
+                    .pending
+                    .drain(..)
+                    .partition(|j| j.host == host && matches!(j.kind, Kind::Page(_)));
+                queue.pending = keep;
+                done.extend(drop.into_iter().filter_map(|j| match j.kind {
+                    Kind::Page(job) => Some(Done::Page {
+                        job,
+                        result: Err(anyhow!("skipped: {host} asked us to slow down")),
+                    }),
+                    Kind::Feed(_) => None,
+                }));
+            }
         }
         shared.changed.notify_all();
-        if tx.send(done).is_err() {
-            return; // nobody is listening any more
+        for d in done {
+            if tx.send(d).is_err() {
+                return; // nobody is listening any more
+            }
         }
     }
 }
 
-const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5";
-
-/// Fetch an article page's HTML.
-fn fetch_page(fetcher: &dyn Fetcher, url: &str) -> Result<String> {
+/// Fetch an article page (see `feed::PagePolicy`) and let plugins read it.
+fn page_tags(fetcher: &dyn Fetcher, plugins: &Registry, job: &PageJob) -> Result<Vec<Suggestion>> {
     let request = Request {
-        url,
-        accept: Some(PAGE_ACCEPT),
+        url: &job.url,
+        page: Some(PagePolicy {
+            allow_private: job.allow_private,
+        }),
         ..Request::default()
     };
-    match fetcher.fetch(&request)?.status {
-        Status::Ok { body, .. } => Ok(String::from_utf8_lossy(&body).into_owned()),
-        _ => Err(anyhow!("no page")),
-    }
+    let html = match fetcher.fetch(&request)?.status {
+        Status::Ok { body, .. } => String::from_utf8_lossy(&body).into_owned(),
+        Status::Throttled { .. } => return Err(Throttled.into()),
+        _ => bail!("no page"),
+    };
+    let mut out = Vec::new();
+    plugins.on_page(&job.url, &html, &mut out);
+    Ok(out)
 }
 
 /// Fetch `feed` (conditionally, using its stored validators) and parse it.
@@ -232,7 +290,7 @@ fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
         url: &feed.url,
         etag: feed.etag.as_deref(),
         last_modified: feed.last_modified.as_deref(),
-        accept: None,
+        page: None,
     };
     fetcher.fetch(&request)?.try_map(|bytes, url| {
         let mut parsed = feed::parse(&bytes, url)?;
@@ -396,15 +454,23 @@ pub fn store(
                 }
             }
             db.suggest_tags(feed.id, &suggestions)?;
-            if plugins.wants_pages() {
+            // Pages for entries that are new *now*: not a feed's whole
+            // backlog on its first fetch (an OPML import would otherwise
+            // mean thousands of requests), and at most MAX_PAGES at a time.
+            if plugins.wants_pages() && current.last_fetched.is_some() {
+                let feed_host = host(&feed.url);
                 for &i in &new_entries {
                     let e = &entries[i];
+                    if pages.len() == MAX_PAGES {
+                        break;
+                    }
                     if let (Some(link), Some(entry_id)) = (&e.link, db.entry_id(feed.id, &e.guid)?)
                         && feed::is_web_url(link)
                     {
                         pages.push(PageJob {
                             entry_id,
                             url: link.clone(),
+                            allow_private: host(link) == feed_host,
                         });
                     }
                 }
@@ -442,20 +508,13 @@ pub fn store(
     }))
 }
 
-/// Store the result of fetching an article page: let plugins that want
-/// pages suggest tags from it. Returns how many were added; a failed fetch
-/// or a since-deleted entry is quietly skipped (pages are best effort).
-pub fn store_page(
-    db: &Db,
-    plugins: &Registry,
-    job: &PageJob,
-    result: Result<String>,
-) -> Result<usize> {
-    let (Ok(html), Some(entry)) = (result, db.entry(job.entry_id)?) else {
+/// Store tags plugins found on an article page. Returns how many were
+/// added; a failed fetch or a since-deleted entry is quietly skipped (pages
+/// are best effort).
+pub fn store_page(db: &Db, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<usize> {
+    let (Ok(suggestions), Some(entry)) = (result, db.entry(job.entry_id)?) else {
         return Ok(0);
     };
-    let mut suggestions = Vec::new();
-    plugins.on_page(&entry, &html, &mut suggestions);
     db.suggest_entry_tags(entry.id, entry.feed_id, &suggestions)
 }
 
@@ -858,47 +917,87 @@ mod tests {
     #[test]
     fn page_metadata_flow() {
         let page = r#"<meta property="article:tag" content="Tokio"><meta property="article:tag" content="Async">"#;
-        let rss = "<rss version=\"2.0\"><channel><title>t</title>\
-            <item><guid>1</guid><title>A</title><link>https://example.com/a</link></item>\
-            <item><guid>2</guid><title>B</title><link>file:///etc/passwd</link></item>\
-            <item><guid>3</guid><title>C</title></item></channel></rss>";
-        let fetcher = Arc::new(FnFetcher(move |r: &Request<'_>| {
-            let body = if r.accept.is_some() { page } else { rss };
-            Ok(Response::ok(r.url, body.as_bytes().to_vec()))
-        }));
-        let mut db = Db::open_in_memory().unwrap();
-        let feed = db.add_feed("https://example.com/rss", "").unwrap();
-
-        // Off by default: no pages.
-        let r = refresh_feed(
-            &mut db,
-            &*fetcher,
-            &Registry::default(),
-            &Tagger::default(),
-            &feed,
-        )
-        .unwrap();
-        assert!(r.pages.is_empty());
-
-        let plugins = Registry::from_names(&["page-metadata".into()]).unwrap();
+        let items = Arc::new(Mutex::new(String::new()));
+        let fetcher = {
+            let items = Arc::clone(&items);
+            Arc::new(FnFetcher(move |r: &Request<'_>| {
+                let body = match r.page {
+                    Some(_) => page.to_string(),
+                    None => format!(
+                        "<rss version=\"2.0\"><channel><title>t</title>{}</channel></rss>",
+                        items.lock().unwrap()
+                    ),
+                };
+                Ok(Response::ok(r.url, body.into_bytes()))
+            }))
+        };
+        let item =
+            |g: &str, link: &str| format!("<item><guid>{g}</guid><title>{g}</title>{link}</item>");
+        let plugins = Arc::new(Registry::from_names(&["page-metadata".into()]).unwrap());
         assert!(plugins.wants_pages());
-        let feed2 = db.add_feed("https://example.org/rss", "").unwrap();
-        let r = refresh_feed(&mut db, &*fetcher, &plugins, &Tagger::default(), &feed2).unwrap();
-        assert_eq!(
-            r.pages.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(),
-            vec!["https://example.com/a"],
-            "only http(s) links"
-        );
-        let again = refresh_feed(&mut db, &*fetcher, &plugins, &Tagger::default(), &feed2).unwrap();
-        assert!(again.pages.is_empty(), "only new entries");
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = db.add_feed("https://example.org/rss", "").unwrap();
+        let refresh = |db: &mut Db, plugins: &Registry| {
+            let feed = db.feed(feed.id).unwrap().unwrap();
+            refresh_feed(db, &*fetcher, plugins, &Tagger::default(), &feed).unwrap()
+        };
 
-        // Fetch the page through the pool and store its tags.
-        let refresher = Refresher::new(fetcher, 1, 1);
+        // The first fetch is the feed's backlog: no pages for it.
+        *items.lock().unwrap() = item("old", "<link>https://example.com/old</link>");
+        assert!(
+            refresh(&mut db, &plugins).pages.is_empty(),
+            "no pages on the first fetch"
+        );
+
+        // Later, only new entries with http(s) links; private addresses only
+        // for pages on the feed's own host.
+        items
+            .lock()
+            .unwrap()
+            .push_str(&item("a", "<link>https://example.com/a</link>"));
+        items
+            .lock()
+            .unwrap()
+            .push_str(&item("b", "<link>file:///etc/passwd</link>"));
+        items.lock().unwrap().push_str(&item("c", ""));
+        items
+            .lock()
+            .unwrap()
+            .push_str(&item("d", "<link>https://example.org/d</link>"));
+        let r = refresh(&mut db, &plugins);
+        let pages: Vec<_> = r
+            .pages
+            .iter()
+            .map(|p| (p.url.as_str(), p.allow_private))
+            .collect();
+        assert_eq!(
+            pages,
+            vec![
+                ("https://example.com/a", false),
+                ("https://example.org/d", true)
+            ]
+        );
+        assert!(
+            refresh(&mut db, &Registry::default()).pages.is_empty(),
+            "off without the plugin"
+        );
+
+        // At most MAX_PAGES per refresh.
+        for i in 0..30 {
+            items.lock().unwrap().push_str(&item(
+                &format!("n{i}"),
+                &format!("<link>https://example.com/{i}</link>"),
+            ));
+        }
+        assert_eq!(refresh(&mut db, &plugins).pages.len(), MAX_PAGES);
+
+        // Fetch a page through the pool; plugins read it on the worker.
+        let refresher = Refresher::new(fetcher, Arc::clone(&plugins), 1, 1);
         refresher.spawn_page(r.pages[0].clone());
         let Some(Done::Page { job, result }) = refresher.recv() else {
             panic!("expected a page");
         };
-        assert_eq!(store_page(&db, &plugins, &job, result).unwrap(), 2);
+        assert_eq!(store_page(&db, &job, result).unwrap(), 2);
         let e = db.entry(job.entry_id).unwrap().unwrap();
         assert_eq!(e.suggested, vec!["Async", "Tokio"]);
         assert_eq!(
@@ -906,33 +1005,81 @@ mod tests {
             crate::model::TagSource::Page
         );
         // A failed or stale page is skipped quietly.
-        assert_eq!(
-            store_page(&db, &plugins, &job, Err(anyhow!("404"))).unwrap(),
-            0
-        );
+        assert_eq!(store_page(&db, &job, Err(anyhow!("404"))).unwrap(), 0);
         let gone = PageJob {
             entry_id: 9999,
             url: "https://x".into(),
+            allow_private: false,
         };
+        assert_eq!(store_page(&db, &gone, Ok(Vec::new())).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_throttling_host_gets_no_more_pages() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fetcher = {
+            let hits = Arc::clone(&hits);
+            FnFetcher(move |r: &Request<'_>| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let status = if r.url.contains("slow.example") {
+                    Status::Throttled { retry_after: None }
+                } else {
+                    Status::Ok {
+                        body: b"<html></html>".to_vec(),
+                        etag: None,
+                        last_modified: None,
+                    }
+                };
+                Ok(Response {
+                    status,
+                    url: r.url.into(),
+                    permanent: true,
+                })
+            })
+        };
+        let refresher = Refresher::new(Arc::new(fetcher), Arc::default(), 1, 1);
+        let job = |u: &str| PageJob {
+            entry_id: 1,
+            url: u.into(),
+            allow_private: false,
+        };
+        for i in 0..5 {
+            refresher.spawn_page(job(&format!("https://slow.example/{i}")));
+        }
+        refresher.spawn_page(job("https://fine.example/x"));
+        let mut skipped = 0;
+        let mut ok = 0;
+        for _ in 0..6 {
+            match refresher.recv() {
+                Some(Done::Page { result: Ok(_), .. }) => ok += 1,
+                Some(Done::Page { result: Err(_), .. }) => skipped += 1,
+                _ => panic!("expected pages"),
+            }
+        }
+        assert_eq!((ok, skipped), (1, 5), "every page still reports back");
         assert_eq!(
-            store_page(&db, &plugins, &gone, Ok(page.into())).unwrap(),
-            0
+            hits.load(Ordering::SeqCst),
+            2,
+            "one request to the slow host, one elsewhere"
         );
     }
 
     #[test]
     fn feeds_are_fetched_before_pages() {
-        let page = |u: &str| {
-            Job::Page(PageJob {
+        let page = |u: &str| Job {
+            host: host(u),
+            kind: Kind::Page(PageJob {
                 entry_id: 1,
                 url: u.into(),
-            })
+                allow_private: false,
+            }),
         };
-        let feed = |u: &str| {
-            Job::Feed(Feed {
+        let feed = |u: &str| Job {
+            host: host(u),
+            kind: Kind::Feed(Feed {
                 url: u.into(),
                 ..Feed::default()
-            })
+            }),
         };
         let pending: VecDeque<Job> = [
             page("https://a/p"),
@@ -1005,7 +1152,7 @@ mod tests {
 
     #[test]
     fn background_refresh() {
-        let r = Refresher::new(Arc::new(FnFetcher(sample)), 2, 1);
+        let r = Refresher::new(Arc::new(FnFetcher(sample)), Arc::default(), 2, 1);
         let db = Db::open_in_memory().unwrap();
         for url in ["good", "bad", "panic"] {
             r.spawn(db.add_feed(url, "").unwrap());
@@ -1055,7 +1202,7 @@ mod tests {
                 Ok(Response::ok(r.url, SAMPLE_RSS.as_bytes().to_vec()))
             })
         };
-        let refresher = Refresher::new(Arc::new(fetcher), workers, per_host);
+        let refresher = Refresher::new(Arc::new(fetcher), Arc::default(), workers, per_host);
         let db = Db::open_in_memory().unwrap();
         let mut n = 0;
         for host in ["a.example", "b.example", "c.example", "d.example"] {

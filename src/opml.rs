@@ -14,6 +14,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::db::Db;
+use crate::feed::clean_line;
 use crate::model::{Feed, parse_tags};
 
 /// A subscription read from an OPML file.
@@ -104,10 +105,8 @@ fn attrs(el: &BytesStart<'_>) -> Result<Attrs> {
     let (mut url, mut title, mut text, mut category) = (None, None, None, String::new());
     for attr in el.attributes() {
         let attr = attr?;
-        let value = attr
-            .normalized_value(XmlVersion::Implicit1_0)?
-            .trim()
-            .to_string();
+        // OPML files are untrusted too: no control characters in what we store.
+        let value = clean_line(&attr.normalized_value(XmlVersion::Implicit1_0)?);
         // Some exporters lowercase attribute names, so match case-insensitively.
         let key = attr.key.local_name();
         let key = key.as_ref();

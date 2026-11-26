@@ -184,23 +184,24 @@ pub struct Stats {
     pub lifetime_read: i64,
 }
 
-/// Tidy a tag name: trimmed, without a leading `#`, and with commas (which
-/// separate tags) turned into spaces. `None` if nothing is left.
+/// Tidy a tag name: control and invisible characters removed (tags come
+/// from untrusted feeds and pages), trimmed, without a leading `#`, and with
+/// commas (which separate tags) turned into spaces. `None` if nothing is
+/// left.
 pub fn tag_name(raw: &str) -> Option<String> {
-    let name = raw.trim().trim_start_matches('#').trim().replace(',', " ");
+    let clean = crate::feed::clean_line(raw);
+    let name = clean.trim_start_matches('#').trim().replace(',', " ");
     (!name.is_empty()).then_some(name)
 }
 
 /// Split a comma-separated list of tags, tidying each and dropping
 /// duplicates (ignoring case), in order.
 pub fn parse_tags(list: &str) -> Vec<String> {
-    let mut tags: Vec<String> = Vec::new();
-    for name in list.split(',').filter_map(tag_name) {
-        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
-            tags.push(name);
-        }
-    }
-    tags
+    let mut seen = std::collections::HashSet::new();
+    list.split(',')
+        .filter_map(tag_name)
+        .filter(|name| seen.insert(name.to_lowercase()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -214,5 +215,9 @@ mod tests {
             vec!["rust", "Tech", "news"]
         );
         assert_eq!(tag_name("  #  "), None);
+        assert_eq!(
+            tag_name("\u{1b}[31mred\u{7}\u{202e}").as_deref(),
+            Some("[31mred")
+        );
     }
 }

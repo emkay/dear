@@ -41,8 +41,9 @@ pub trait Plugin: Send + Sync {
         false
     }
 
-    /// Called with the HTML of a new entry's page (see `wants_pages`).
-    fn on_page(&self, _entry: &Entry, _html: &str, _out: &mut Vec<Suggestion>) {}
+    /// Called with the start (up to `feed::PAGE_MAX` bytes) of a new entry's
+    /// page at `url` (see `wants_pages`). Runs on a fetch worker thread.
+    fn on_page(&self, _url: &str, _html: &str, _out: &mut Vec<Suggestion>) {}
 }
 
 /// Ordered collection of enabled plugins.
@@ -104,9 +105,9 @@ impl Registry {
         self.plugins.iter().any(|p| p.wants_pages())
     }
 
-    pub fn on_page(&self, entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {
+    pub fn on_page(&self, url: &str, html: &str, out: &mut Vec<Suggestion>) {
         for p in self.plugins.iter().filter(|p| p.wants_pages()) {
-            p.on_page(entry, html, out);
+            p.on_page(url, html, out);
         }
     }
 
@@ -132,7 +133,7 @@ impl Plugin for PageMetadata {
     fn wants_pages(&self) -> bool {
         true
     }
-    fn on_page(&self, _entry: &Entry, html: &str, out: &mut Vec<Suggestion>) {
+    fn on_page(&self, _url: &str, html: &str, out: &mut Vec<Suggestion>) {
         out.extend(crate::page::tags(html).into_iter().map(|tag| Suggestion {
             tag,
             source: TagSource::Page,

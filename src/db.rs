@@ -228,6 +228,48 @@ pub fn fts_query(input: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+/// Take the entries matching `filter` out of the keyword statistics, before
+/// they are deleted, so `term_df` doesn't only ever grow. (Skipped when
+/// keywords were never counted.)
+fn forget_documents<P: rusqlite::Params>(conn: &Connection, filter: &str, params: P) -> Result<()> {
+    let docs: i64 = conn
+        .query_row(
+            "SELECT value FROM counters WHERE name = ?1",
+            [KEYWORD_DOCS],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if docs == 0 {
+        return Ok(());
+    }
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    let mut n = 0;
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT title, content FROM entries WHERE {filter}"
+        ))?;
+        let mut rows = stmt.query(params)?;
+        while let Some(r) = rows.next()? {
+            let (title, content): (String, String) = (r.get(0)?, r.get(1)?);
+            for (term, _) in crate::keywords::terms(&title, &content) {
+                *counts.entry(term).or_default() += 1;
+            }
+            n += 1;
+        }
+    }
+    let mut update = conn.prepare("UPDATE term_df SET df = df - ?2 WHERE term = ?1")?;
+    for (term, k) in &counts {
+        update.execute(params![term, k])?;
+    }
+    conn.execute("DELETE FROM term_df WHERE df <= 0", [])?;
+    conn.execute(
+        "UPDATE counters SET value = MAX(value - ?2, 0) WHERE name = ?1",
+        params![KEYWORD_DOCS, n],
+    )?;
+    Ok(())
+}
+
 /// Remove tags nothing uses any more. Tags with only rejected suggestions
 /// are kept, so the rejection is remembered.
 fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
@@ -254,7 +296,8 @@ fn add_suggestions(
     suggestions: &[Suggestion],
 ) -> Result<usize> {
     let mut added = 0;
-    for s in suggestions {
+    // Plugins and feeds could send any number; a handful is plenty.
+    for s in suggestions.iter().take(MAX_SUGGESTIONS) {
         let Some(name) = tag_name(&s.tag) else {
             continue;
         };
@@ -328,8 +371,8 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
 
 const LIFETIME_READ: &str = "lifetime_read";
 const KEYWORD_DOCS: &str = "keyword_docs";
-/// Set once existing entries have been added to the search index.
-const SEARCH_INDEXED: &str = "search_indexed";
+/// Most tag suggestions stored per entry at a time.
+const MAX_SUGGESTIONS: usize = 50;
 const SEARCH_INSERT: &str = "INSERT INTO entries_fts (rowid, title, body) VALUES (?1, ?2, ?3)";
 /// Bumped whenever the user changes tags, so learned profiles are rebuilt.
 const TAG_MODEL_VERSION: &str = "tag_model_version";
@@ -357,32 +400,24 @@ impl Db {
         Ok(db)
     }
 
-    /// Index entries stored before full-text search existed (once; under
-    /// the write lock, so two dear processes don't both do it).
+    /// Add entries missing from the search index (on every open; cheap when
+    /// none are missing). Under the write lock, so two dear processes don't
+    /// both do it.
     fn index_for_search(&self) -> Result<()> {
         let tx = self.write_tx()?;
-        let done: Option<i64> = tx
-            .query_row(
-                "SELECT value FROM counters WHERE name = ?1",
-                [SEARCH_INDEXED],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if done.is_none() {
-            {
-                let mut stmt = tx.prepare("SELECT id, title, content FROM entries")?;
-                let mut insert = tx.prepare(SEARCH_INSERT)?;
-                let mut rows = stmt.query([])?;
-                while let Some(r) = rows.next()? {
-                    let (id, title, content): (i64, String, String) =
-                        (r.get(0)?, r.get(1)?, r.get(2)?);
-                    insert.execute(params![id, title, plain_text(&content)])?;
-                }
-            }
-            tx.execute(
-                "INSERT INTO counters (name, value) VALUES (?1, 1)",
-                [SEARCH_INDEXED],
+        {
+            // Anything not indexed yet: entries from before search existed,
+            // or inserted by an older dear still running during an upgrade.
+            let mut stmt = tx.prepare(
+                "SELECT id, title, content FROM entries \
+                 WHERE id NOT IN (SELECT rowid FROM entries_fts)",
             )?;
+            let mut insert = tx.prepare(SEARCH_INSERT)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (id, title, content): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                insert.execute(params![id, title, plain_text(&content)])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -452,11 +487,14 @@ impl Db {
     }
 
     pub fn delete_feed(&self, id: i64) -> Result<()> {
-        let n = self.conn.execute("DELETE FROM feeds WHERE id = ?1", [id])?;
+        let tx = self.write_tx()?;
+        forget_documents(&tx, "feed_id = ?1", [id])?;
+        let n = tx.execute("DELETE FROM feeds WHERE id = ?1", [id])?;
         if n == 0 {
             bail!("no feed with id {id}");
         }
-        prune_tags(&self.conn)?;
+        prune_tags(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1027,6 +1065,7 @@ impl Db {
             ),
             [&cutoff],
         )?;
+        forget_documents(&tx, OLD_READ, [&cutoff])?;
         let n = tx.execute(&format!("DELETE FROM entries WHERE {OLD_READ}"), [&cutoff])?;
         tx.commit()?;
         Ok(n)
@@ -1143,18 +1182,41 @@ impl Db {
         Ok(())
     }
 
-    /// Entries from any feed whose title or content contains `query`
-    /// (ASCII case-insensitive), newest first, at most 500.
     /// Full-text search over titles and content (see [`fts_query`] for the
     /// syntax), best matches first (title matches weigh more), at most 500.
+    /// When that finds nothing, falls back to a plain substring search, which
+    /// covers what whole-word search can't: text without spaces (Chinese,
+    /// Japanese) and fragments inside words ("script" in "JavaScript").
     pub fn search_entries(&self, query: &str) -> Result<Vec<Entry>> {
-        let Some(query) = fts_query(query) else {
+        if let Some(fts) = fts_query(query) {
+            let found = self.query_entries(
+                "JOIN entries_fts ON entries_fts.rowid = e.id WHERE entries_fts MATCH ?1 \
+                 ORDER BY bm25(entries_fts, 5.0, 1.0), e.published DESC, e.id DESC LIMIT 500",
+                [fts],
+                None,
+            )?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        self.search_substring(query.trim())
+    }
+
+    /// Entries whose title or content contains `query` (ASCII
+    /// case-insensitive; `%` and `_` are literal), newest first, at most 500.
+    /// Slower than FTS, and it sees the HTML, so it's only a fallback.
+    fn search_substring(&self, query: &str) -> Result<Vec<Entry>> {
+        if query.is_empty() {
             return Ok(Vec::new());
-        };
+        }
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
         self.query_entries(
-            "JOIN entries_fts ON entries_fts.rowid = e.id WHERE entries_fts MATCH ?1 \
-             ORDER BY bm25(entries_fts, 5.0, 1.0), e.published DESC, e.id DESC LIMIT 500",
-            [query],
+            "WHERE e.title LIKE ?1 ESCAPE '\\' OR e.content LIKE ?1 ESCAPE '\\' \
+             ORDER BY e.published DESC, e.id DESC LIMIT 500",
+            [format!("%{escaped}%")],
             None,
         )
     }
@@ -1373,7 +1435,18 @@ mod tests {
         assert_eq!(found("\"async code\""), vec!["b"], "phrase");
         assert!(found("\"code async\"").is_empty());
         assert_eq!(found("cafe"), vec!["c"], "accents folded");
-        assert!(found("href").is_empty(), "markup isn't searched");
+        // Markup isn't in the index; only the substring fallback (which runs
+        // when the text has no match) sees it. That's the known trade-off.
+        let fts_only = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"href\"'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(fts_only, 0, "markup isn't indexed");
+        assert_eq!(found("href"), vec!["b"], "fallback sees the HTML");
         assert_eq!(found("100%"), vec!["b"]);
         // FTS syntax in the query is just text, not an error.
         for odd in [
@@ -1381,7 +1454,11 @@ mod tests {
         ] {
             db.search_entries(odd).unwrap();
         }
-        assert!(found("%").is_empty());
+        assert_eq!(found("%"), vec!["b"], "fallback: % is literal (\"100%\")");
+        assert!(
+            found("_").is_empty(),
+            "fallback: _ is literal, not a wildcard"
+        );
 
         // Deleted entries (cleanup, or a deleted feed) leave the index.
         db.delete_feed(f.id).unwrap();
@@ -1391,6 +1468,74 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM entries_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn search_falls_back_to_substrings() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let mut zh = entry("zh");
+        zh.title = "我喜欢学习编程语言".into();
+        let mut js = entry("js");
+        js.content = "<p>Modern JavaScript tips</p>".into();
+        db.insert_entries(f.id, &[zh, js]).unwrap();
+        let found = |q: &str| -> Vec<String> {
+            db.search_entries(q)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.guid)
+                .collect()
+        };
+        assert_eq!(found("编程"), vec!["zh"], "no spaces between words");
+        assert_eq!(found("script"), vec!["js"], "inside a word");
+        assert!(found("nothing-like-this").is_empty());
+        assert!(found("   ").is_empty());
+    }
+
+    #[test]
+    fn missing_entries_are_indexed_on_every_open() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(f.id, &[entry("1")]).unwrap();
+        // As if an older dear (without search) inserted one.
+        db.conn
+            .execute(
+                "INSERT INTO entries (feed_id, guid, title, content, fetched_at) \
+                 VALUES (?1, 'late', 'Late zebra', '', '')",
+                [f.id],
+            )
+            .unwrap();
+        db.index_for_search().unwrap();
+        assert_eq!(db.search_entries("zebra").unwrap()[0].guid, "late");
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "each entry once");
+    }
+
+    #[test]
+    fn deleting_entries_updates_keyword_counts() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        let doc = |g: &str| NewEntry {
+            title: "zebra".into(),
+            ..entry(g)
+        };
+        db.insert_entries(a.id, &[doc("a1"), doc("a2")]).unwrap();
+        db.insert_entries(b.id, &[doc("b1")]).unwrap();
+        let (df, docs) = db.rebuild_term_index(crate::keywords::terms).unwrap();
+        assert_eq!((df["zebra"], docs), (3, 3));
+        db.delete_feed(a.id).unwrap();
+        assert_eq!(db.term_dfs(["zebra"]).unwrap()["zebra"], 1);
+        assert_eq!(db.keyword_docs().unwrap(), 1);
+        db.delete_feed(b.id).unwrap();
+        assert!(
+            db.term_dfs(["zebra"]).unwrap().is_empty(),
+            "zero counts are removed"
+        );
+        assert_eq!(db.keyword_docs().unwrap(), 0);
     }
 
     #[test]

@@ -101,13 +101,34 @@ fn run(
                     _ => println!("{line}"),
                 }
             }
-            Done::Page { job, result } => page_tags += store_page(db, plugins, &job, result)?,
+            // Pages are best effort: a failure to store one (e.g. the TUI
+            // holding the write lock) shouldn't stop the feeds still coming.
+            Done::Page { job, result } => match store_page(db, &job, result) {
+                Ok(n) => page_tags += n,
+                Err(e) => eprintln!(
+                    "page {}: {}",
+                    clean_line(&job.url),
+                    clean_line(&format!("{e:#}"))
+                ),
+            },
         }
     }
     Ok(page_tags)
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match real_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // Errors can carry text from feeds or OPML files: print them
+            // through clean_line so they can't send escape sequences.
+            eprintln!("Error: {}", clean_line(&format!("{e:#}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = Config::load(cli.config.as_deref())?;
     if let Some(db) = cli.db {
@@ -136,8 +157,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let plugins = Registry::from_names(&config.plugins.enabled)
-        .map_err(|unknown| anyhow!("unknown plugin(s) in config: {}", unknown.join(", ")))?;
+    let plugins = Arc::new(
+        Registry::from_names(&config.plugins.enabled)
+            .map_err(|unknown| anyhow!("unknown plugin(s) in config: {}", unknown.join(", ")))?,
+    );
     let db_path = config.database_path()?;
     let mut db = Db::open(&db_path)?;
     let tagger = Tagger::new(&config.tags)?;
@@ -164,8 +187,12 @@ fn main() -> Result<()> {
             }
             if !report.pages.is_empty() {
                 let g = &config.general;
-                let refresher =
-                    Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+                let refresher = Refresher::new(
+                    fetcher,
+                    Arc::clone(&plugins),
+                    g.max_concurrent_fetches,
+                    g.max_fetches_per_host,
+                );
                 for page in &report.pages {
                     refresher.spawn_page(page.clone());
                 }
@@ -220,8 +247,12 @@ fn main() -> Result<()> {
             // report each feed as it finishes.
             let (live, gone): (Vec<_>, Vec<_>) = db.feeds()?.into_iter().partition(|f| !f.gone);
             let g = &config.general;
-            let refresher =
-                Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+            let refresher = Refresher::new(
+                fetcher,
+                Arc::clone(&plugins),
+                g.max_concurrent_fetches,
+                g.max_fetches_per_host,
+            );
             for feed in &live {
                 refresher.spawn(feed.clone());
             }

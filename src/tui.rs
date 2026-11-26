@@ -20,7 +20,12 @@ const CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
     let g = &app.config.general;
-    let refresher = Refresher::new(fetcher, g.max_concurrent_fetches, g.max_fetches_per_host);
+    let refresher = Refresher::new(
+        fetcher,
+        Arc::clone(&app.plugins),
+        g.max_concurrent_fetches,
+        g.max_fetches_per_host,
+    );
     app.queue_startup(Utc::now())?;
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &refresher);

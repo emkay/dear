@@ -38,9 +38,18 @@ pub fn terms(title: &str, html: &str) -> Vec<(String, u32)> {
         }
     }
     let mut terms: Vec<(String, u32)> = counts.into_iter().collect();
+    // Keep the most frequent words: plenty for keywords and similarity,
+    // and an adversarial entry can't produce millions of terms.
+    if terms.len() > MAX_TERMS {
+        terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        terms.truncate(MAX_TERMS);
+    }
     terms.sort();
     terms
 }
+
+/// Words counted per entry.
+pub const MAX_TERMS: usize = 300;
 
 /// Candidate words in `text`, lowercased.
 pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -592,6 +601,17 @@ mod tests {
         assert_eq!(profile.len(), 1, "keeps the strongest words");
         assert!(profile.contains_key("tokio") || profile.contains_key("async"));
         assert!(centroid(std::iter::empty(), 5).is_empty());
+    }
+
+    #[test]
+    fn terms_are_capped() {
+        let many: String = (0..1000).map(|i| format!("word{i:04} ")).collect();
+        let t = terms(&format!("word0001 word0001 {many}"), "");
+        assert_eq!(t.len(), MAX_TERMS, "capped");
+        assert!(
+            t.iter().any(|(w, n)| w == "word0001" && *n > 3),
+            "most frequent kept"
+        );
     }
 
     #[test]
