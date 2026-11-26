@@ -15,6 +15,8 @@ use crate::ui;
 
 /// How often to look for feeds due for auto-refresh.
 const DUE_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How often to delete old read entries (if enabled).
+const CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
     let refresher = Refresher::new(fetcher);
@@ -28,9 +30,21 @@ pub fn run(mut app: App, fetcher: Arc<dyn Fetcher>) -> Result<()> {
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, refresher: &Refresher) -> Result<()> {
-    // `None` checks immediately on start so stale feeds refresh right away.
+    // `None` runs immediately on start.
     let mut last_due_check: Option<Instant> = None;
+    let mut last_cleanup: Option<Instant> = None;
     while !app.should_quit {
+        if last_cleanup.is_none_or(|t| t.elapsed() >= CLEANUP_EVERY) {
+            match app.cleanup(Utc::now()) {
+                // Skipped while reading: try again on the next tick.
+                Ok(None) => {}
+                Ok(Some(_)) => last_cleanup = Some(Instant::now()),
+                Err(e) => {
+                    last_cleanup = Some(Instant::now());
+                    app.status = Some(format!("cleanup failed: {e:#}"));
+                }
+            }
+        }
         if last_due_check.is_none_or(|t| t.elapsed() >= DUE_CHECK_EVERY) {
             last_due_check = Some(Instant::now());
             if let Err(e) = app.queue_due(Utc::now()) {

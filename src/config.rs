@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, TimeDelta, Utc};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
@@ -33,6 +34,26 @@ pub struct General {
     pub refresh_interval_mins: u64,
     /// HTTP timeout in seconds when fetching feeds.
     pub timeout_secs: u64,
+    /// Delete read entries older than this many days once their feed no
+    /// longer lists them. Starred and unread entries are never deleted.
+    /// `0` keeps everything.
+    pub delete_read_after_days: u64,
+}
+
+impl General {
+    /// Cutoff for deleting old read entries, or `None` if cleanup is off.
+    pub fn delete_read_before(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        days_before(now, self.delete_read_after_days)
+    }
+}
+
+/// `now` minus `days`, or `None` when `days` is 0 or out of range.
+pub fn days_before(now: DateTime<Utc>, days: u64) -> Option<DateTime<Utc>> {
+    i64::try_from(days)
+        .ok()
+        .filter(|&d| d > 0)
+        .and_then(TimeDelta::try_days)
+        .and_then(|d| now.checked_sub_signed(d))
 }
 
 impl Default for General {
@@ -41,6 +62,7 @@ impl Default for General {
             refresh_on_start: false,
             refresh_interval_mins: 30,
             timeout_secs: 20,
+            delete_read_after_days: 0,
         }
     }
 }
@@ -140,6 +162,16 @@ mod tests {
         assert_eq!(c.ui.reader_width, 80);
         assert_eq!(c.plugins.enabled, vec!["reading-time"]);
         assert_eq!(c.keys["down"], vec!["j", "Ctrl-n"]);
+    }
+
+    #[test]
+    fn cleanup_cutoff() {
+        let now = Utc::now();
+        let mut g = General::default();
+        assert_eq!(g.delete_read_before(now), None, "off by default");
+        g.delete_read_after_days = 30;
+        assert_eq!(g.delete_read_before(now), Some(now - TimeDelta::days(30)));
+        assert_eq!(days_before(now, u64::MAX), None);
     }
 
     #[test]

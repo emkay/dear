@@ -8,6 +8,7 @@ A terminal RSS/Atom reader built with [ratatui](https://ratatui.rs), backed by S
 cargo run                                  # start the TUI
 cargo run -- add https://blog.rust-lang.org/feed.xml --folder Rust
 cargo run -- list | refresh | stats | plugins | keys | paths | remove <id>
+cargo run -- cleanup [--days N]            # delete old read entries now
 cargo run -- import subscriptions.opml     # OPML from another reader
 cargo run -- export [file.opml]            # OPML to a file, or stdout
 ```
@@ -59,6 +60,15 @@ one key to two actions is an error. Key syntax: single characters (`G`, `/`),
 names (`Enter`, `Esc`, `Tab`, `Space`, `Up`, `PageDown`, `F1`, ...) and
 `Ctrl-` / `Alt-` prefixes. Ctrl-C always quits, and keys inside prompts and
 forms are fixed. The footer and `?` help show the configured keys.
+
+## Cleaning up old entries
+
+Set `general.delete_read_after_days` (off by default) to delete read entries
+older than that many days. Starred and unread entries are never deleted, and
+neither are entries the feed still lists, which would otherwise come back as
+unread on the next refresh. Cleanup runs when the TUI starts, hourly while it
+is open, after `dear refresh`, and on demand with `dear cleanup`. The lifetime
+read count is kept.
 
 ## Folders
 

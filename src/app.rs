@@ -785,6 +785,25 @@ impl App {
         Ok(())
     }
 
+    /// Delete old read entries if `delete_read_after_days` is set, returning
+    /// how many were deleted (0 when cleanup is off). Returns `None` when
+    /// skipped because the reader is open: it steps through a list that may
+    /// contain them, so the caller should retry later.
+    pub fn cleanup(&mut self, now: DateTime<Utc>) -> Result<Option<usize>> {
+        let Some(cutoff) = self.config.general.delete_read_before(now) else {
+            return Ok(Some(0));
+        };
+        if matches!(self.view(), View::Reader { .. }) {
+            return Ok(None);
+        }
+        let n = self.db.delete_old_read(cutoff)?;
+        if n > 0 {
+            self.status = Some(format!("cleaned up {n} old read entries"));
+            self.reload()?;
+        }
+        Ok(Some(n))
+    }
+
     /// Drain the refresh queue, returning the feeds to fetch now. Feeds that
     /// are already being fetched (or queued twice) are skipped.
     pub fn start_refreshes(&mut self) -> Vec<Feed> {
@@ -1399,6 +1418,35 @@ mod tests {
         app.config.general.refresh_interval_mins = 0;
         app.queue_due(now + TimeDelta::days(1)).unwrap();
         assert!(app.refresh_queue.is_empty(), "0 disables auto-refresh");
+    }
+
+    #[test]
+    fn cleanup_respects_config_and_reader() {
+        let (mut app, feed) = app_with_feed();
+        app.handle_key(key('2'));
+        app.handle_key(key('M'));
+        // A later fetch no longer lists either (read) sample post.
+        let later = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><guid>other</guid><title>Other</title></item></channel></rss>";
+        app.apply_fetch(&feed, parse(later.as_bytes())).unwrap();
+        let far_future = Utc::now() + TimeDelta::days(3650);
+
+        assert_eq!(app.cleanup(far_future).unwrap(), Some(0), "off by default");
+        app.config.general.delete_read_after_days = 30;
+        app.handle_key(key('l'));
+        app.handle_key(key('l'));
+        assert!(matches!(app.view(), View::Reader { .. }));
+        assert_eq!(
+            app.cleanup(far_future).unwrap(),
+            None,
+            "skipped while reading"
+        );
+        app.handle_key(key('h'));
+
+        assert_eq!(app.cleanup(far_future).unwrap(), Some(2));
+        let left: Vec<_> = app.entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(left, vec!["Other"], "list reloaded; unread entry kept");
+        assert!(app.status.as_deref().unwrap().contains("cleaned up 2"));
     }
 
     #[test]

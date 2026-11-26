@@ -51,6 +51,12 @@ ALTER TABLE feeds ADD COLUMN folder TEXT;
     r#"
 CREATE TABLE collapsed_folders (name TEXT PRIMARY KEY);
 "#,
+    // 5: when each entry was last present in its feed, so cleanup only
+    // deletes entries the feed no longer lists (and so won't re-add as new).
+    // NULL for entries from before this migration: not seen since.
+    r#"
+ALTER TABLE entries ADD COLUMN last_seen TEXT;
+"#,
 ];
 
 pub struct Db {
@@ -296,34 +302,62 @@ impl Db {
     // ---- entries ---------------------------------------------------------
 
     /// Insert entries not already stored (matched by guid) and return how
-    /// many were new. Existing entries, including their read state, are left
-    /// untouched.
+    /// many were new. Existing entries keep their content and read state but
+    /// are marked as seen in this fetch.
     pub fn insert_entries(&mut self, feed_id: i64, entries: &[NewEntry]) -> Result<usize> {
+        self.insert_entries_at(feed_id, entries, Utc::now())
+    }
+
+    fn insert_entries_at(
+        &mut self,
+        feed_id: i64,
+        entries: &[NewEntry],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let now = ts(&now);
         let tx = self.conn.transaction()?;
         let mut inserted = 0;
         {
-            let mut stmt = tx.prepare(
+            let mut seen =
+                tx.prepare("UPDATE entries SET last_seen = ?3 WHERE feed_id = ?1 AND guid = ?2")?;
+            let mut insert = tx.prepare(
                 "INSERT INTO entries \
-                   (feed_id, guid, title, link, author, published, content, fetched_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                 ON CONFLICT (feed_id, guid) DO NOTHING",
+                   (feed_id, guid, title, link, author, published, content, fetched_at, last_seen) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             )?;
-            let now = ts(&Utc::now());
             for e in entries {
-                inserted += stmt.execute(params![
-                    feed_id,
-                    e.guid,
-                    e.title,
-                    e.link,
-                    e.author,
-                    e.published.as_ref().map(ts),
-                    e.content,
-                    now,
-                ])?;
+                // Also covers a guid repeated within one fetch.
+                if seen.execute(params![feed_id, e.guid, now])? == 0 {
+                    inserted += insert.execute(params![
+                        feed_id,
+                        e.guid,
+                        e.title,
+                        e.link,
+                        e.author,
+                        e.published.as_ref().map(ts),
+                        e.content,
+                        now,
+                    ])?;
+                }
             }
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Delete read, unstarred entries older than `cutoff` (by publish date,
+    /// or fetch date if unknown) that their feed's latest successful fetch
+    /// no longer listed. Entries still in a feed are kept, since deleting
+    /// them would bring them back as unread on the next refresh.
+    pub fn delete_old_read(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM entries \
+             WHERE read = 1 AND starred = 0 \
+               AND COALESCE(published, fetched_at) < ?1 \
+               AND COALESCE(last_seen, '') < \
+                   (SELECT MAX(e2.last_seen) FROM entries e2 WHERE e2.feed_id = entries.feed_id)",
+            [ts(&cutoff)],
+        )?)
     }
 
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
@@ -469,6 +503,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeDelta;
 
     fn entry(guid: &str) -> NewEntry {
         NewEntry {
@@ -681,6 +716,94 @@ mod tests {
         db.set_collapsed("Tech", true).unwrap();
         db.set_collapsed("Tech", false).unwrap();
         assert!(names(&db).is_empty());
+    }
+
+    #[test]
+    fn cleanup_deletes_only_old_read_entries_gone_from_feed() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let now = Utc::now();
+        let old = |guid: &str| NewEntry {
+            published: Some(now - TimeDelta::days(100)),
+            ..entry(guid)
+        };
+        let all = [
+            old("gone-read"),
+            old("gone-unread"),
+            old("gone-starred"),
+            old("kept"),
+            entry("new"),
+        ];
+        db.insert_entries_at(f.id, &all, now - TimeDelta::days(2))
+            .unwrap();
+        for e in db.unread_entries().unwrap() {
+            if e.guid != "gone-unread" {
+                db.set_read(e.id, true).unwrap();
+            }
+            if e.guid == "gone-starred" {
+                db.set_starred(e.id, true).unwrap();
+            }
+        }
+        let cutoff = now - TimeDelta::days(30);
+        assert_eq!(
+            db.delete_old_read(cutoff).unwrap(),
+            0,
+            "everything still in the feed"
+        );
+
+        // The next fetch only lists "kept" and "new".
+        let n = db
+            .insert_entries_at(f.id, &[old("kept"), entry("new"), entry("new")], now)
+            .unwrap();
+        assert_eq!(n, 0, "nothing new; duplicate guids in one fetch are fine");
+        assert_eq!(db.delete_old_read(cutoff).unwrap(), 1);
+        let mut left: Vec<_> = db
+            .entries_for_feed(f.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.guid)
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["gone-starred", "gone-unread", "kept", "new"]);
+        assert_eq!(
+            db.stats().unwrap().lifetime_read,
+            4,
+            "lifetime count survives"
+        );
+
+        // A recent read entry that left the feed is kept until it is old.
+        db.insert_entries_at(f.id, &[old("kept")], now + TimeDelta::seconds(1))
+            .unwrap();
+        assert_eq!(db.delete_old_read(cutoff).unwrap(), 0);
+    }
+
+    #[test]
+    fn cleanup_waits_for_a_fetch_after_upgrading() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let old = NewEntry {
+            published: Some(Utc::now() - TimeDelta::days(100)),
+            ..entry("a")
+        };
+        db.insert_entries(f.id, &[old]).unwrap();
+        let id = db.unread_entries().unwrap()[0].id;
+        db.set_read(id, true).unwrap();
+        // As if from before migration 5: never seen by a tracked fetch.
+        db.conn
+            .execute("UPDATE entries SET last_seen = NULL", [])
+            .unwrap();
+        let cutoff = Utc::now() - TimeDelta::days(30);
+        assert_eq!(
+            db.delete_old_read(cutoff).unwrap(),
+            0,
+            "unknown until the feed is fetched"
+        );
+        db.insert_entries(f.id, &[entry("b")]).unwrap();
+        assert_eq!(
+            db.delete_old_read(cutoff).unwrap(),
+            1,
+            "a fetch without it means it's gone"
+        );
     }
 
     #[test]

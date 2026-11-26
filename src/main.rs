@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use dear::app::App;
@@ -46,6 +47,12 @@ enum Command {
     Remove { id: i64 },
     /// Fetch all feeds without starting the UI
     Refresh,
+    /// Delete old read entries (see `general.delete_read_after_days`)
+    Cleanup {
+        /// Delete read entries older than this many days, overriding the config
+        #[arg(long)]
+        days: Option<u64>,
+    },
     /// Show read / unread counts
     Stats,
     /// List available plugins
@@ -141,6 +148,21 @@ fn main() -> Result<()> {
                     Err(e) => eprintln!("{}: {e:#}", feed.title),
                 }
             }
+            if let Some(cutoff) = config.general.delete_read_before(Utc::now()) {
+                println!(
+                    "cleaned up {} old read entries",
+                    db.delete_old_read(cutoff)?
+                );
+            }
+        }
+        Some(Command::Cleanup { days }) => {
+            let days = days.unwrap_or(config.general.delete_read_after_days);
+            let cutoff = dear::config::days_before(Utc::now(), days)
+                .context("no retention set: pass --days N or set general.delete_read_after_days")?;
+            println!(
+                "cleaned up {} old read entries",
+                db.delete_old_read(cutoff)?
+            );
         }
         Some(Command::Stats) => {
             let s = db.stats()?;
