@@ -133,7 +133,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             View::Dashboard => "j/k move  l open  m toggle read  r refresh  R refresh all  ? help",
             View::Feeds => "j/k move  l open  a add  e edit  d delete  r refresh  ? help",
             View::Entries { .. } => "j/k move  l open  h back  m toggle read  M mark all  ? help",
-            View::Reader { .. } => "j/k scroll  h back  o open link  m toggle read  ? help",
+            View::Reader { .. } => {
+                "j/k scroll  J/K next/prev  h back  o open link  m toggle read  ? help"
+            }
         })
         .dim(),
     };
@@ -278,6 +280,7 @@ fn draw_help(frame: &mut Frame) {
         ("g / G", "top / bottom"),
         ("Ctrl-d / Ctrl-u", "page down / up"),
         ("l / → / Enter", "open"),
+        ("J / K, n / p", "next / previous entry"),
         ("h / ← / Esc", "back"),
         ("Tab, 1, 2", "dashboard / feeds"),
         ("a", "add feed"),

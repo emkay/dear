@@ -59,6 +59,9 @@ pub enum Action {
     PageUp,
     PageDown,
     Open,
+    /// Next / previous entry from the reader; plain down / up in lists.
+    NextEntry,
+    PrevEntry,
     Back,
     Quit,
     NextTab,
@@ -91,6 +94,8 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::PageDown | KeyCode::Char(' ') => Action::PageDown,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::Open,
+        KeyCode::Char('J' | 'n') => Action::NextEntry,
+        KeyCode::Char('K' | 'p') => Action::PrevEntry,
         KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Backspace => Action::Back,
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Tab => Action::NextTab,
@@ -183,7 +188,8 @@ impl App {
         match self.view() {
             View::Dashboard | View::Entries { .. } => self.entries.len(),
             View::Feeds => self.feeds.len(),
-            View::Reader { .. } => 0,
+            // The reader steps through the list it was opened from.
+            View::Reader { .. } => self.entries.len(),
         }
     }
 
@@ -251,7 +257,6 @@ impl App {
 
     fn push(&mut self, view: View) -> Result<()> {
         self.stack.push(view);
-        self.selected = 0;
         self.scroll = 0;
         self.load(None)
     }
@@ -383,8 +388,12 @@ impl App {
             }
             Action::Top if in_reader => self.scroll = 0,
             Action::Bottom if in_reader => self.scroll = u16::MAX,
-            Action::Up => self.selected = self.selected.saturating_sub(1),
-            Action::Down => self.selected = (self.selected + 1).min(len.saturating_sub(1)),
+            Action::NextEntry if in_reader => self.step_reader(true)?,
+            Action::PrevEntry if in_reader => self.step_reader(false)?,
+            Action::Up | Action::PrevEntry => self.selected = self.selected.saturating_sub(1),
+            Action::Down | Action::NextEntry => {
+                self.selected = (self.selected + 1).min(len.saturating_sub(1));
+            }
             Action::Top => self.selected = 0,
             Action::Bottom => self.selected = len.saturating_sub(1),
             Action::PageUp => self.selected = self.selected.saturating_sub(page),
@@ -457,10 +466,13 @@ impl App {
             View::Feeds => {
                 if let Some(s) = self.feeds.get(self.selected) {
                     let feed_id = s.feed.id;
+                    self.selected = 0;
                     self.push(View::Entries { feed_id })?;
                 }
             }
             View::Dashboard | View::Entries { .. } => {
+                // `selected` keeps pointing into the list while reading, so
+                // next/previous can step through it.
                 if let Some(e) = self.entries.get(self.selected) {
                     let entry_id = e.id;
                     self.db.set_read(entry_id, true)?;
@@ -470,6 +482,25 @@ impl App {
             View::Reader { .. } => {}
         }
         Ok(())
+    }
+
+    /// In the reader, show the entry `forward` (next) or back (previous) in
+    /// the list the reader was opened from, marking it read.
+    fn step_reader(&mut self, forward: bool) -> Result<()> {
+        let target = if forward {
+            self.selected.checked_add(1)
+        } else {
+            self.selected.checked_sub(1)
+        };
+        let Some((i, entry_id)) = target.and_then(|i| self.entries.get(i).map(|e| (i, e.id)))
+        else {
+            self.status = Some(if forward { "last entry" } else { "first entry" }.into());
+            return Ok(());
+        };
+        self.selected = i;
+        self.db.set_read(entry_id, true)?;
+        self.stack.pop();
+        self.push(View::Reader { entry_id })
     }
 
     /// Queue feeds whose last fetch is older than the configured refresh
@@ -646,6 +677,65 @@ mod tests {
         assert!(!app.should_quit);
         app.handle_key(key('q'));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn reader_steps_through_list() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('2'));
+        app.handle_key(key('l'));
+        let ids: Vec<_> = app.entries.iter().map(|e| e.id).collect();
+
+        app.handle_key(key('l'));
+        app.handle_key(key('j'));
+        app.handle_key(key('J'));
+        assert_eq!(app.view(), &View::Reader { entry_id: ids[1] });
+        assert_eq!(app.scroll, 0, "scroll resets for the new entry");
+        assert!(app.reader.as_ref().unwrap().entry.read);
+        assert_eq!(
+            app.stack.len(),
+            3,
+            "stepping replaces the reader, not stacks it"
+        );
+
+        app.handle_key(key('n'));
+        assert_eq!(app.status.as_deref(), Some("last entry"));
+        assert_eq!(app.view(), &View::Reader { entry_id: ids[1] });
+
+        app.handle_key(key('K'));
+        assert_eq!(app.view(), &View::Reader { entry_id: ids[0] });
+        app.handle_key(key('p'));
+        assert_eq!(app.status.as_deref(), Some("first entry"));
+
+        app.handle_key(key('J'));
+        app.handle_key(key('h'));
+        assert_eq!(app.selected, 1, "back to the list on the last entry read");
+    }
+
+    #[test]
+    fn dashboard_cursor_stays_after_reading() {
+        let (mut app, feed) = app_with_feed();
+        let more = "<rss version=\"2.0\"><channel><title>t</title>\
+            <item><guid>c</guid><title>C</title></item></channel></rss>";
+        app.apply_fetch(&feed, parse(more.as_bytes())).unwrap();
+        assert_eq!(app.entries.len(), 3);
+        app.handle_key(key('j'));
+        let next = app.entries[2].id;
+        // Reading entry 1 removes it from the unread list; the cursor should
+        // land on the entry that followed it, not jump to the top.
+        app.handle_key(key('l'));
+        app.handle_key(key('h'));
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries[app.selected].id, next);
+    }
+
+    #[test]
+    fn next_prev_move_in_lists() {
+        let (mut app, _) = app_with_feed();
+        app.handle_key(key('J'));
+        assert_eq!(app.selected, 1);
+        app.handle_key(key('K'));
+        assert_eq!(app.selected, 0);
     }
 
     #[test]
