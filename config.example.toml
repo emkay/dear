@@ -19,7 +19,26 @@ delete_read_after_days = 90
 
 [ui]
 date_format = "%Y-%m-%d %H:%M"
-reader_width = 100
+# Entry text width in columns; around 70-80 is easiest to read.
+reader_width = 78
+# Blank columns either side of the entry text.
+reader_padding = 2
+# 2 puts a blank row after every line of entry text.
+line_spacing = 1
+# Bright colours, nothing faded, reversed selection.
+high_contrast = false
+# Leave unset to follow NO_COLOR; true/false overrides it.
+# colors = true
+
+# Colour overrides: names ("light-cyan"), "#rrggbb" or 256-colour indexes.
+# highlight is the selected row's background; the rest are text colours.
+[ui.theme]
+# text = "white"
+# muted = "250"
+# link = "light-cyan"
+# tag = "light-blue"
+# feed = "light-magenta"
+# title, accent, key, error, border, highlight
 
 [plugins]
 # Run in order. See `dear plugins` for the list.

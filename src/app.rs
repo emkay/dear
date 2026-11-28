@@ -19,6 +19,7 @@ use crate::model::{
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult, PageJob};
 use crate::tagging::Tagger;
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
@@ -228,6 +229,8 @@ pub struct App {
     pub config: Config,
     pub keymap: Keymap,
     pub tagger: Tagger,
+    /// Styles built from `config.ui`.
+    pub theme: Theme,
     /// Navigation stack; the last element is the current view.
     pub stack: Vec<View>,
     /// For each view below the top, the row its cursor was on, restored when
@@ -268,10 +271,12 @@ impl App {
     pub fn new(db: Db, plugins: impl Into<Arc<Registry>>, config: Config) -> Result<Self> {
         let keymap = Keymap::new(&config.keys).context("invalid [keys] in config")?;
         let tagger = Tagger::new(&config.tags)?;
+        let theme = Theme::new(&config.ui)?;
         let mut app = Self {
             db,
             plugins: plugins.into(),
             tagger,
+            theme,
             config,
             keymap,
             stack: vec![View::Dashboard],

@@ -85,15 +85,58 @@ pub struct Ui {
     pub date_format: String,
     /// Maximum width of rendered entry text.
     pub reader_width: u16,
+    /// Blank columns on each side of the entry text, inside the border.
+    pub reader_padding: u16,
+    /// Rows per line of entry text: 2 leaves a blank row after each line.
+    pub line_spacing: u16,
+    /// Bright colours, no faded text, reversed selection.
+    pub high_contrast: bool,
+    /// Use colours. Unset follows `NO_COLOR` (see `resolve_colors`).
+    pub colors: Option<bool>,
+    /// Per-role colour overrides.
+    pub theme: ThemeColors,
+}
+
+impl Ui {
+    /// Fill in `colors` from the `NO_COLOR` convention when the config
+    /// doesn't say: a non-empty `NO_COLOR` turns colours off.
+    pub fn resolve_colors(&mut self, no_color: Option<&std::ffi::OsStr>) {
+        self.colors
+            .get_or_insert_with(|| no_color.is_none_or(|v| v.is_empty()));
+    }
 }
 
 impl Default for Ui {
     fn default() -> Self {
         Self {
             date_format: "%Y-%m-%d %H:%M".into(),
-            reader_width: 100,
+            reader_width: 78,
+            reader_padding: 2,
+            line_spacing: 1,
+            high_contrast: false,
+            colors: None,
+            theme: ThemeColors::default(),
         }
     }
+}
+
+/// `[ui.theme]`: colours as names ("light-cyan"), `#rrggbb` or a
+/// 256-colour index ("250"). `highlight` is the selected row's background;
+/// the rest are text colours.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeColors {
+    pub text: Option<String>,
+    pub muted: Option<String>,
+    pub title: Option<String>,
+    pub link: Option<String>,
+    pub tag: Option<String>,
+    pub feed: Option<String>,
+    pub accent: Option<String>,
+    pub key: Option<String>,
+    pub error: Option<String>,
+    pub border: Option<String>,
+    pub highlight: Option<String>,
 }
 
 /// Automatic tag suggestions.
@@ -211,6 +254,17 @@ impl Config {
         StrftimeItems::new(&config.ui.date_format)
             .parse()
             .map_err(|e| anyhow!("ui.date_format {:?}: {e}", config.ui.date_format))?;
+        let ui = &config.ui;
+        if !(20..=500).contains(&ui.reader_width) {
+            bail!("ui.reader_width must be between 20 and 500");
+        }
+        if ui.reader_padding > 20 {
+            bail!("ui.reader_padding must be at most 20");
+        }
+        if !(1..=3).contains(&ui.line_spacing) {
+            bail!("ui.line_spacing must be 1, 2 or 3");
+        }
+        crate::theme::Theme::new(ui)?;
         Ok(config)
     }
 
@@ -319,6 +373,49 @@ mod tests {
             err("[[tags.rules]]\ntag = \"x\"\npattern = \"x\"\nmatch = [\"body\"]")
                 .contains("body")
         );
+    }
+
+    #[test]
+    fn reader_layout() {
+        let ui = Config::default().ui;
+        assert_eq!(
+            (ui.reader_width, ui.reader_padding, ui.line_spacing),
+            (78, 2, 1)
+        );
+        assert!(Config::parse("[ui]\nline_spacing = 2").is_ok());
+        assert!(Config::parse("[ui]\nline_spacing = 0").is_err());
+        assert!(Config::parse("[ui]\nline_spacing = 4").is_err());
+        assert!(Config::parse("[ui]\nreader_padding = 21").is_err());
+        assert!(Config::parse("[ui]\nreader_width = 19").is_err());
+    }
+
+    #[test]
+    fn colors_follow_no_color_unless_set() {
+        let resolve = |toml: &str, env: Option<&str>| {
+            let mut ui = Config::parse(toml).unwrap().ui;
+            ui.resolve_colors(env.map(std::ffi::OsStr::new));
+            ui.colors
+        };
+        assert_eq!(resolve("", None), Some(true));
+        assert_eq!(
+            resolve("", Some("")),
+            Some(true),
+            "empty NO_COLOR is ignored"
+        );
+        assert_eq!(resolve("", Some("1")), Some(false));
+        assert_eq!(resolve("[ui]\ncolors = true", Some("1")), Some(true));
+        assert_eq!(resolve("[ui]\ncolors = false", None), Some(false));
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../config.example.toml");
+        Config::parse(example).unwrap();
+        // Including the commented-out colour overrides.
+        let uncommented = example
+            .replace("# text =", "text =")
+            .replace("# link =", "link =");
+        Config::parse(&uncommented).unwrap();
     }
 
     #[test]

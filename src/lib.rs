@@ -13,5 +13,6 @@ pub mod page;
 pub mod plugin;
 pub mod refresh;
 pub mod tagging;
+pub mod theme;
 pub mod tui;
 pub mod ui;

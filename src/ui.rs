@@ -1,17 +1,19 @@
 //! Rendering.
 
+use std::sync::LazyLock;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap,
+};
+use regex::Regex;
 
 use crate::app::{Action, App, FeedRow, Field, Mode, PanelRow, View};
 use crate::model::Entry;
-
-const HIGHLIGHT: Style = Style::new()
-    .bg(Color::DarkGray)
-    .add_modifier(Modifier::BOLD);
+use crate::theme::Theme;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] = Layout::vertical([
@@ -57,7 +59,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.render_widget(
                 Paragraph::new(format!("{prompt}\n\n[y]es / [n]o"))
                     .wrap(Wrap { trim: true })
-                    .block(Block::bordered().title(" Confirm ").red()),
+                    .block(Block::bordered().title(" Confirm ").style(app.theme.error)),
                 area,
             );
         }
@@ -80,11 +82,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             ])
             .areas(inner);
             let field = |label: &str, value: &str, focused: bool| {
-                let style = if focused {
-                    Style::new().yellow()
-                } else {
-                    Style::new()
-                };
+                let style = if focused { app.theme.key } else { Style::new() };
                 Line::from(vec![
                     Span::styled(format!("{label:>6}: "), style.bold()),
                     Span::raw(value.to_string()),
@@ -107,7 +105,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Paragraph::new(
                     "Tab: next field  Enter: save  Esc: cancel  (tags: comma-separated, optional)",
                 )
-                .dim(),
+                .style(app.theme.muted),
                 hint,
             );
         }
@@ -138,15 +136,20 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     if !app.in_flight.is_empty() {
         counts = format!("⟳ {} · {counts}", app.in_flight.len());
     }
-    frame.render_widget(Paragraph::new(counts).right_aligned().dim(), right);
+    frame.render_widget(
+        Paragraph::new(counts)
+            .right_aligned()
+            .style(app.theme.muted),
+        right,
+    );
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let prompt = |label: &str, text: &str| {
         Line::from(vec![
-            Span::styled(label.to_string(), Style::new().yellow().bold()),
+            Span::styled(label.to_string(), app.theme.key.bold()),
             Span::raw(format!("{text}█")),
-            Span::styled("   Enter: done  Esc: cancel", Style::new().dim()),
+            Span::styled("   Enter: done  Esc: cancel", app.theme.muted),
         ])
     };
     let text = match (&app.mode, &app.status) {
@@ -154,8 +157,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         (Mode::Search(q), _) => prompt("search (words, \"phrase\", prefix*): ", q),
         (Mode::AddEntryTag { name, .. }, _) => prompt("add tag: ", name),
         (Mode::RenameTag { name, .. }, _) => prompt("rename tag (empty removes): ", name),
-        (_, Some(s)) => Line::from(s.clone()).yellow(),
-        (_, None) => Line::from(footer_hints(app)).dim(),
+        (_, Some(s)) => Line::from(s.clone()).style(app.theme.key),
+        (_, None) => Line::from(footer_hints(app)).style(app.theme.muted),
     };
     frame.render_widget(Paragraph::new(text), area);
 }
@@ -251,27 +254,22 @@ fn entry_item<'a>(app: &App, e: &'a Entry, show_feed: bool) -> ListItem<'a> {
         (true, true) => "✓ ",
     };
     let star = if e.starred { "★ " } else { "  " };
+    let t = &app.theme;
     let mut spans = vec![
-        Span::styled(marker, Style::new().cyan()),
-        Span::styled(star, Style::new().yellow()),
-        Span::styled(format!("{date:<16} "), Style::new().dim()),
+        Span::styled(marker, t.accent),
+        Span::styled(star, t.key),
+        Span::styled(format!("{date:<16} "), t.muted),
     ];
     if show_feed {
-        spans.push(Span::styled(
-            format!("{:<20.20} ", e.feed_title),
-            Style::new().magenta(),
-        ));
+        spans.push(Span::styled(format!("{:<20.20} ", e.feed_title), t.feed));
     }
-    let title = Span::raw(e.title.as_str());
-    spans.push(if e.read { title.dim() } else { title.bold() });
+    let title = if e.read { t.muted } else { t.title };
+    spans.push(Span::styled(e.title.as_str(), title));
     for tag in &e.tags {
-        spans.push(Span::styled(format!(" #{tag}"), Style::new().blue()));
+        spans.push(Span::styled(format!(" #{tag}"), t.tag));
     }
     if !e.suggested.is_empty() {
-        spans.push(Span::styled(
-            format!(" ~{}", e.suggested.len()),
-            Style::new().dim(),
-        ));
+        spans.push(Span::styled(format!(" ~{}", e.suggested.len()), t.muted));
     }
     ListItem::new(Line::from(spans))
 }
@@ -317,7 +315,10 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
                 ),
             }
         };
-        frame.render_widget(Paragraph::new(msg).dim().block(block), area);
+        frame.render_widget(
+            Paragraph::new(msg).style(app.theme.muted).block(block),
+            area,
+        );
         return;
     }
     let items: Vec<_> = app
@@ -327,7 +328,9 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
         .collect();
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(
-        List::new(items).block(block).highlight_style(HIGHLIGHT),
+        List::new(items)
+            .block(block)
+            .highlight_style(app.theme.highlight),
         area,
         &mut state,
     );
@@ -347,13 +350,16 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                 app.key_hint(Action::Back)
             )
         };
-        frame.render_widget(Paragraph::new(msg).dim().block(block), area);
+        frame.render_widget(
+            Paragraph::new(msg).style(app.theme.muted).block(block),
+            area,
+        );
         return;
     }
     let counts = |unread: i64, total: i64| {
         [
-            Span::styled(format!("{unread:>5} "), Style::new().cyan().bold()),
-            Span::styled(format!("/{total:<5} "), Style::new().dim()),
+            Span::styled(format!("{unread:>5} "), app.theme.accent.bold()),
+            Span::styled(format!("/{total:<5} "), app.theme.muted),
         ]
     };
     let items: Vec<_> = app
@@ -372,7 +378,7 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                     let arrow = if *collapsed { "▸" } else { "▾" };
                     spans.push(Span::styled(
                         format!("{arrow} {name}"),
-                        Style::new().bold().blue(),
+                        app.theme.tag.bold(),
                     ));
                 }
                 FeedRow::Feed(s, tag) => {
@@ -380,11 +386,11 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
                     let indent = if tag.is_some() { "    " } else { "" };
                     spans.push(Span::raw(indent));
                     if s.feed.gone {
-                        spans.push(Span::styled("✗ ", Style::new().red()));
+                        spans.push(Span::styled("✗ ", app.theme.error));
                     }
                     spans.push(Span::raw(s.feed.title.clone()));
                     if let Some(err) = &s.feed.last_error {
-                        spans.push(Span::styled(format!("  ⚠ {err}"), Style::new().red()));
+                        spans.push(Span::styled(format!("  ⚠ {err}"), app.theme.error));
                     }
                 }
             }
@@ -393,7 +399,9 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(
-        List::new(items).block(block).highlight_style(HIGHLIGHT),
+        List::new(items)
+            .block(block)
+            .highlight_style(app.theme.highlight),
         area,
         &mut state,
     );
@@ -403,36 +411,35 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(reader) = &app.reader else {
         return;
     };
+    let t = &app.theme;
+    let ui = &app.config.ui;
     let entry = &reader.entry;
     let mut meta = Vec::new();
     if entry.starred {
-        meta.push(Span::styled("★ ", Style::new().yellow()));
+        meta.push(Span::styled("★ ", t.key));
     }
-    meta.push(Span::styled(
-        entry.feed_title.clone(),
-        Style::new().magenta(),
-    ));
+    meta.push(Span::styled(entry.feed_title.clone(), t.feed));
     if let Some(a) = &entry.author {
-        meta.push(Span::raw(format!(" · {a}")));
+        meta.push(Span::styled(format!(" · {a}"), t.muted));
     }
     if let Some(d) = entry.published {
-        meta.push(Span::raw(format!(
-            " · {}",
-            d.format(&app.config.ui.date_format)
-        )));
+        meta.push(Span::styled(
+            format!(" · {}", d.format(&ui.date_format)),
+            t.muted,
+        ));
     }
     let mut lines = vec![
-        Line::from(entry.title.clone()).bold(),
-        Line::from(meta).dim(),
+        Line::from(Span::styled(entry.title.clone(), t.title)),
+        Line::from(meta),
     ];
     if let Some(link) = &entry.link {
-        lines.push(Line::from(link.clone()).blue().underlined());
+        lines.push(Line::from(Span::styled(link.clone(), t.link)));
     }
     if !entry.tags.is_empty() || !entry.suggested.is_empty() {
         let mut spans: Vec<Span> = entry
             .tags
             .iter()
-            .map(|t| Span::styled(format!("#{t} "), Style::new().blue()))
+            .map(|tag| Span::styled(format!("#{tag} "), t.tag))
             .collect();
         if !entry.suggested.is_empty() {
             spans.push(Span::styled(
@@ -441,24 +448,34 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
                     entry.suggested.join(", "),
                     app.key_hint(Action::EditTags)
                 ),
-                Style::new().dim(),
+                t.muted,
             ));
         }
         lines.push(Line::from(spans));
     }
     lines.push(Line::default());
-    lines.extend(Text::raw(reader.text.clone()).lines);
+    lines.extend(body_lines(&reader.text, t, ui.line_spacing));
 
-    let width = app.config.ui.reader_width.saturating_add(2).min(area.width);
+    let padding = ui.reader_padding;
+    // Text, padding on both sides, and the two borders.
+    let width = ui
+        .reader_width
+        .saturating_add(padding.saturating_mul(2))
+        .saturating_add(2)
+        .min(area.width);
     let area = Rect {
         x: area.x + (area.width - width) / 2,
         width,
         ..area
     };
+    let block = Block::new()
+        .borders(Borders::LEFT | Borders::RIGHT)
+        .border_style(t.border)
+        .padding(Padding::horizontal(padding));
     // Clamp scrolling so the last line can reach the bottom but not beyond.
     // Wrapped height is estimated by character width, which is close enough
     // because html2text already wraps the body to `reader_width`.
-    let inner = usize::from(width.saturating_sub(2).max(1));
+    let inner = usize::from(block.inner(area).width.max(1));
     let height: usize = lines.iter().map(|l| l.width().div_ceil(inner).max(1)).sum();
     let max_scroll = height.saturating_sub(usize::from(area.height));
     app.scroll = app
@@ -468,9 +485,44 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((app.scroll, 0))
-            .block(Block::new().borders(Borders::LEFT | Borders::RIGHT).dim()),
+            .block(block),
         area,
     );
+}
+
+/// `[link text][1]` in html2text's output.
+static LINK_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\[\]]*\]\[\d+\]").expect("valid"));
+/// `[1]: https://...` in the link list at the end.
+static LINK_NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\d+\]: ").expect("valid"));
+
+/// The entry body as styled lines: links and their footnotes in the link
+/// style, and `spacing - 1` blank rows after each line.
+fn body_lines<'a>(text: &'a str, t: &Theme, spacing: u16) -> Vec<Line<'a>> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        out.push(if LINK_NOTE.is_match(line) {
+            Line::from(Span::styled(line, t.link))
+        } else {
+            let mut spans = Vec::new();
+            let mut last = 0;
+            for m in LINK_REF.find_iter(line) {
+                if m.start() > last {
+                    spans.push(Span::styled(&line[last..m.start()], t.text));
+                }
+                spans.push(Span::styled(m.as_str(), t.link));
+                last = m.end();
+            }
+            if last < line.len() || spans.is_empty() {
+                spans.push(Span::styled(&line[last..], t.text));
+            }
+            Line::from(spans)
+        });
+        for _ in 1..spacing {
+            out.push(Line::default());
+        }
+    }
+    out
 }
 
 /// The tags panel: the entry's tags, suggestions and feed tags. `selected`
@@ -484,31 +536,34 @@ fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize)
         .flatten()
         .map(|e| e.title)
         .unwrap_or_default();
+    let t = &app.theme;
     let mut lines: Vec<Line> = rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
             let (mark, style, note) = match row {
-                PanelRow::Tag(_, source) => ("✓", Style::new().blue(), source.as_str()),
-                PanelRow::Suggested(_, source) => ("?", Style::new().yellow(), source.as_str()),
-                PanelRow::Feed(_) => (" ", Style::new().dim(), "feed"),
+                PanelRow::Tag(_, source) => ("✓", t.tag, source.as_str()),
+                PanelRow::Suggested(_, source) => ("?", t.key, source.as_str()),
+                PanelRow::Feed(_) => (" ", t.muted, "feed"),
             };
             let line = Line::from(vec![
                 Span::styled(format!(" {mark} {}", row.tag()), style),
-                Span::styled(format!("  ({note})"), Style::new().dim()),
+                Span::styled(format!("  ({note})"), t.muted),
             ]);
             if i == selected {
-                line.patch_style(HIGHLIGHT)
+                line.patch_style(t.highlight)
             } else {
                 line
             }
         })
         .collect();
     if lines.is_empty() {
-        lines.push(Line::from(" No tags yet.").dim());
+        lines.push(Line::from(" No tags yet.").style(t.muted));
     }
     lines.push(Line::default());
-    lines.push(Line::from(" y accept  n reject/remove  A accept all  a add  Esc close").dim());
+    lines.push(
+        Line::from(" y accept  n reject/remove  A accept all  a add  Esc close").style(t.muted),
+    );
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -589,7 +644,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
         .iter()
         .map(|(k, desc)| {
             Line::from(vec![
-                Span::styled(format!(" {k:>key_width$}  "), Style::new().yellow()),
+                Span::styled(format!(" {k:>key_width$}  "), app.theme.key),
                 Span::raw(*desc),
             ])
         })
@@ -623,6 +678,7 @@ mod tests {
     use crate::plugin::Registry;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     fn screen(app: &mut App) -> String {
         screen_sized(app, 20)
@@ -781,5 +837,77 @@ mod tests {
 
         app.perform(crate::app::Action::Add).unwrap();
         assert!(screen(&mut app).contains("Add feed"));
+    }
+
+    /// An app with the sample feed's first entry open in the reader.
+    fn reader_app(config: Config) -> App {
+        let db = Db::open_in_memory().unwrap();
+        let mut app = App::new(db, Registry::default(), config).unwrap();
+        let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
+        app.apply_fetch(
+            &feed,
+            Ok(crate::feed::Response::ok(
+                &feed.url,
+                parse(SAMPLE_RSS.as_bytes(), TEST_URL).unwrap(),
+            )),
+        )
+        .unwrap();
+        app.perform(crate::app::Action::Open).unwrap();
+        app
+    }
+
+    #[test]
+    fn reader_body_is_not_dimmed_and_is_padded() {
+        let mut app = reader_app(Config::default());
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let y = (0..20)
+            .find(|&y| (0..100).any(|x| buf[(x, y)].symbol() == "H"))
+            .expect("body on screen");
+        let x = (0..100).find(|&x| buf[(x, y)].symbol() == "H").unwrap();
+        let cell = &buf[(x, y)];
+        assert!(!cell.modifier.contains(Modifier::DIM), "{cell:?}");
+        // 78 columns of text + 2 padding each side + 2 borders, centred.
+        let left = (100 - 84) / 2;
+        assert_eq!(buf[(left, y)].symbol(), "│");
+        assert_eq!(x, left + 1 + 2, "text starts after the padding");
+    }
+
+    #[test]
+    fn line_spacing_adds_blank_rows() {
+        let mut config = Config::default();
+        config.ui.line_spacing = 2;
+        let mut app = reader_app(config);
+        app.reader.as_mut().unwrap().text = "one\ntwo".into();
+        let s = screen(&mut app);
+        let rows: Vec<&str> = s.lines().collect();
+        let one = rows.iter().position(|r| r.contains("one")).unwrap();
+        assert!(!rows[one + 1].contains("two"), "{s}");
+        assert!(rows[one + 2].contains("two"), "{s}");
+    }
+
+    #[test]
+    fn links_and_footnotes_use_the_link_style() {
+        let t = Theme::default();
+        let text = "Read [the docs][1] now.\n\n[1]: https://example.com/docs";
+        let lines = body_lines(text, &t, 1);
+        let styled: Vec<(&str, Style)> = lines[0]
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style))
+            .collect();
+        assert_eq!(
+            styled,
+            vec![
+                ("Read ", t.text),
+                ("[the docs][1]", t.link),
+                (" now.", t.text)
+            ]
+        );
+        assert_eq!(lines[1].spans[0].content, "");
+        assert_eq!(lines[2].spans[0].style, t.link);
+        // Brackets that aren't links are left alone.
+        assert_eq!(body_lines("a [b] c", &t, 1)[0].spans[0].style, t.text);
     }
 }

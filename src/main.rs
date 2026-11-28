@@ -131,6 +131,9 @@ fn main() -> std::process::ExitCode {
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = Config::load(cli.config.as_deref())?;
+    config
+        .ui
+        .resolve_colors(std::env::var_os("NO_COLOR").as_deref());
     if let Some(db) = cli.db {
         config.database = Some(db);
     }

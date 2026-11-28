@@ -48,6 +48,26 @@ dear looks for it.
 While the TUI is open, feeds not fetched for `general.refresh_interval_mins`
 (default 30) are refreshed automatically; set it to `0` to turn this off.
 
+### Readability
+
+The `[ui]` table controls how entries look:
+
+- `reader_width` (default 78) and `reader_padding` (2) set the text column.
+  Font size is up to your terminal (usually Ctrl+= / Ctrl+-).
+- `line_spacing = 2` adds a blank row after each line of entry text.
+- `high_contrast = true` uses bright colours, never fades secondary text,
+  and shows the selection reversed instead of on a grey background.
+- Colours are off when `NO_COLOR` is set (to anything but an empty string);
+  `colors = true` or `false` in the config takes precedence. Without colour,
+  unread entries and links are still marked by symbols, bold and underline.
+- `[ui.theme]` overrides single colours: `text`, `muted`, `title`, `link`,
+  `tag`, `feed`, `accent`, `key`, `error`, `border` and `highlight` (the
+  selection background). Names (`light-cyan`), `#rrggbb` and 256-colour
+  indexes work, and they apply even with colours otherwise off.
+
+Links in entries are numbered, `[text][1]`, with their URLs listed at the
+end, and both are drawn in the link colour.
+
 ### Custom keys
 
 Every key above can be changed in the `[keys]` table of the config; run
@@ -213,6 +233,7 @@ cargo fmt
 - `page.rs` – tags from article pages' metadata (for the `page-metadata` plugin)
 - `keys.rs` – actions, default key bindings and `[keys]` overrides
 - `app.rs` – state and key handling (terminal-independent, unit tested)
+- `theme.rs` – styles from `[ui]`: high contrast, `NO_COLOR`, `[ui.theme]`
 - `ui.rs` – rendering; `tui.rs` – event loop
 
 ## License
