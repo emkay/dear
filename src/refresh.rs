@@ -263,7 +263,7 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
         let host = job.host;
         let done = match job.kind {
             Kind::Feed(feed) => Done::Feed {
-                result: catch_unwind(AssertUnwindSafe(|| fetch(fetcher, &feed)))
+                result: catch_unwind(AssertUnwindSafe(|| fetch(fetcher, plugins, &feed)))
                     .unwrap_or_else(|_| Err(anyhow!("fetch panicked"))),
                 feed: Box::new(feed),
             },
@@ -317,7 +317,7 @@ fn page_tags(fetcher: &dyn Fetcher, plugins: &Registry, job: &PageJob) -> Result
 }
 
 /// Fetch `feed` (conditionally, using its stored validators) and parse it.
-fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
+fn fetch(fetcher: &dyn Fetcher, plugins: &Registry, feed: &Feed) -> FetchResult {
     let request = Request {
         url: &feed.url,
         etag: feed.etag.as_deref(),
@@ -326,8 +326,10 @@ fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
     };
     fetcher.fetch(&request)?.try_map(|bytes, url| {
         let mut parsed = feed::parse(&bytes, url)?;
-        // Counting words is the expensive part of keyword suggestions; do it
-        // here, off the UI thread.
+        // Plugins first, so words are counted in what gets stored. Counting
+        // words is the expensive part of keyword suggestions; do it here,
+        // off the UI thread.
+        plugins.entries_fetched(feed, &mut parsed.entries);
         for e in &mut parsed.entries {
             e.terms = keywords::terms(&e.title, &e.content);
         }
@@ -444,17 +446,13 @@ pub fn store(
             etag,
             last_modified,
         } => {
-            let mut entries = body.entries;
-            plugins.entries_fetched(feed, &mut entries);
+            let entries = body.entries;
             let new_entries = db.insert_new_entries(feed.id, &entries)?;
             let is_new: std::collections::HashSet<usize> = new_entries.iter().copied().collect();
             let new = new_entries.len();
-            // New entries join the keyword statistics before scoring, so a
-            // word shared by two new entries counts as shared.
+            // New entries' terms were stored with them, so a word shared by
+            // two new entries already counts as shared.
             let uses_terms = tagger.uses_terms();
-            if uses_terms {
-                db.add_documents(new_entries.iter().map(|&i| entries[i].terms.as_slice()))?;
-            }
             let docs = db.keyword_docs()?;
             let model = if tagger.max_learned() > 0 && !new_entries.is_empty() {
                 Some(tagger.model(db)?)
@@ -574,7 +572,7 @@ pub fn refresh_feed(
     tagger: &Tagger,
     feed: &Feed,
 ) -> Result<Report> {
-    let result = fetch(fetcher, feed);
+    let result = fetch(fetcher, plugins, feed);
     store(db, plugins, tagger, feed, result, Utc::now())?.context("feed was removed while fetching")
 }
 
@@ -643,7 +641,7 @@ mod tests {
         let now = Utc::now();
         let mut waits = Vec::new();
         for _ in 0..3 {
-            let result = fetch(&FnFetcher(sample), &feed);
+            let result = fetch(&FnFetcher(sample), &Registry::default(), &feed);
             let report = store(&mut db, &plugins, &Tagger::default(), &feed, result, now)
                 .unwrap()
                 .unwrap();
@@ -954,10 +952,16 @@ mod tests {
         let fetcher =
             FnFetcher(move |r: &Request<'_>| Ok(Response::ok(r.url, rss.as_bytes().to_vec())));
         refresh_feed(&mut db, &fetcher, &Registry::default(), &off, &feed).unwrap();
-        assert_eq!(db.keyword_docs().unwrap(), 0);
+        assert!(
+            db.entries_for_feed(feed.id)
+                .unwrap()
+                .iter()
+                .all(|e| e.suggested.is_empty()),
+            "no keywords yet"
+        );
 
         let on = Tagger::default();
-        let (df, docs) = db.rebuild_term_index(keywords::terms).unwrap();
+        let (df, docs) = db.term_index().unwrap();
         assert_eq!((docs, df.get("tokio").copied()), (27, Some(2)));
         let model = crate::learn::Model::default();
         let known = on.known(&db.tags_in_use().unwrap());
@@ -970,7 +974,7 @@ mod tests {
             .find(|e| e.guid == "t2")
             .unwrap();
         assert_eq!(t2.suggested, vec!["tokio"]);
-        assert_eq!(db.keyword_docs().unwrap(), 27, "counter rebuilt too");
+        assert_eq!(db.keyword_docs().unwrap(), 27);
     }
 
     #[test]
@@ -1206,6 +1210,7 @@ mod tests {
         let parsed = |url: &str| {
             fetch(
                 &FnFetcher(sample),
+                &Registry::default(),
                 &Feed {
                     url: url.into(),
                     ..Feed::default()

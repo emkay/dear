@@ -2,7 +2,7 @@
 //! an entry but rare across the user's own stored entries (TF-IDF), after
 //! dropping common English words. Words are stemmed (Snowball English), and
 //! words in the title, headings, emphasis, links and the first paragraph
-//! count more. Offline, English only.
+//! count more (the HTML is read by `html::blocks`). Offline, English only.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -12,9 +12,9 @@ use rust_stemmers::{Algorithm, Stemmer};
 /// No keyword suggestions until this many entries have been counted:
 /// "rare across your entries" means nothing with only a handful.
 pub const MIN_DOCS: u32 = 20;
-/// Bumped whenever `terms` changes what it counts, so stored document
-/// frequencies are recounted (see `Db::open`).
-pub const VERSION: i64 = 2;
+/// Bumped whenever `terms` changes what it counts, so stored terms are
+/// recounted (see `Db::open`).
+pub const VERSION: i64 = 3;
 
 /// What one occurrence of a word counts for: in the body, in a heading,
 /// emphasis, link text or the first paragraph (half again), and in the
@@ -25,25 +25,25 @@ const TITLE_WEIGHT: u32 = 6;
 /// A keyword must count at least this much in its entry: twice in the
 /// body, or once in the title.
 pub const MIN_COUNT: u32 = 2 * BODY_WEIGHT;
-/// The first paragraph ends here at the latest (in characters of text).
-const LEAD_CHARS: usize = 400;
 
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
 
-/// One word of text, as written.
+/// One word of text, as written, with its weight.
 #[derive(Debug, Clone, PartialEq)]
 struct Token {
     surface: String,
+    weight: u32,
     /// First word of a sentence (so its capital letter says nothing).
     sentence_start: bool,
 }
 
-/// A run of text with one weight. `None` marks a break: a phrase can't
-/// span it (punctuation, a stop word or a too-short word).
+/// The words of the title or of one block of the body (a paragraph, list
+/// item, heading, ...). `None` marks a break: a phrase can't span it
+/// (punctuation, a stop word or a too-short word). Inline markup (links,
+/// bold) isn't a break, so phrases and sentences flow through it.
 #[derive(Debug, Default)]
-struct Segment {
-    weight: u32,
-    /// In the title (written in title case, so capitals say nothing).
+struct Block {
+    /// The title (written in title case, so capitals say nothing).
     title: bool,
     tokens: Vec<Option<Token>>,
 }
@@ -56,21 +56,21 @@ pub fn terms(title: &str, html: &str) -> Vec<(String, u32)> {
     let mut counts: HashMap<String, u32> = HashMap::new();
     // Weighted count, and whether it's in the title or more than once.
     let mut phrases: HashMap<String, (u32, bool)> = HashMap::new();
-    for seg in segments(title, html) {
-        let mut prev: Option<String> = None;
-        for token in &seg.tokens {
+    for block in blocks(title, html) {
+        let mut prev: Option<(String, u32)> = None;
+        for token in &block.tokens {
             let Some(token) = token else {
                 prev = None;
                 continue;
             };
             let stem = stem(&token.surface);
-            *counts.entry(stem.clone()).or_default() += seg.weight;
-            if let Some(p) = &prev {
+            *counts.entry(stem.clone()).or_default() += token.weight;
+            if let Some((p, weight)) = &prev {
                 let (n, keep) = phrases.entry(format!("{p} {stem}")).or_default();
-                *keep |= seg.title || *n > 0;
-                *n += seg.weight;
+                *keep |= block.title || *n > 0;
+                *n += token.weight.max(*weight);
             }
-            prev = Some(stem);
+            prev = Some((stem, token.weight));
         }
     }
     counts.extend(
@@ -94,6 +94,9 @@ const PHRASE_BOOST: f64 = 1.5;
 
 /// Terms counted per entry.
 pub const MAX_TERMS: usize = 300;
+
+/// An entry's terms and their weighted counts, sorted by term.
+pub type Terms = Vec<(String, u32)>;
 
 /// How a term is written in an entry: its most common spelling, and
 /// whether it reads as a name (capitalized everywhere in the body, at least
@@ -128,9 +131,9 @@ pub fn surfaces(title: &str, html: &str) -> HashMap<String, Surface> {
         }
     };
     let capital = |w: &str| w.chars().next().is_some_and(char::is_uppercase);
-    for seg in segments(title, html) {
+    for block in blocks(title, html) {
         let mut prev: Option<&Token> = None;
-        for token in &seg.tokens {
+        for token in &block.tokens {
             let Some(token) = token else {
                 prev = None;
                 continue;
@@ -139,7 +142,7 @@ pub fn surfaces(title: &str, html: &str) -> HashMap<String, Surface> {
             note(
                 stem(&token.surface),
                 token.surface.clone(),
-                seg.title,
+                block.title,
                 caps,
                 token.sentence_start,
             );
@@ -147,7 +150,7 @@ pub fn surfaces(title: &str, html: &str) -> HashMap<String, Surface> {
                 note(
                     format!("{} {}", stem(&p.surface), stem(&token.surface)),
                     format!("{} {}", p.surface, token.surface),
-                    seg.title,
+                    block.title,
                     caps && capital(&p.surface),
                     p.sentence_start,
                 );
@@ -197,35 +200,45 @@ pub fn term_key(name: &str) -> String {
 
 /// Candidate words in `text`, lowercased and stemmed (e.g. a feed title's,
 /// to leave out of its keywords).
-pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    tokens(text, false)
-        .into_iter()
-        .flatten()
-        .map(|t| stem(&t.surface))
+pub fn words(text: &str) -> impl Iterator<Item = String> + use<> {
+    let mut tokens = Vec::new();
+    tokenize(text, BODY_WEIGHT, &mut true, &mut tokens);
+    tokens.into_iter().flatten().map(|t| stem(&t.surface))
 }
 
-/// Split the title and HTML body into weighted segments.
-fn segments(title: &str, html: &str) -> Vec<Segment> {
-    let mut out = vec![Segment {
-        weight: TITLE_WEIGHT,
+/// The title and the body's blocks (see `html::blocks`), as words. Words in
+/// the first block (the lead) and emphasised ones weigh more.
+fn blocks(title: &str, html: &str) -> Vec<Block> {
+    let mut out = vec![Block {
         title: true,
-        tokens: tokens(title, true),
+        tokens: Vec::new(),
     }];
-    for (text, weight) in weighted_text(html) {
-        out.push(Segment {
-            weight,
-            title: false,
-            tokens: tokens(&text, true),
-        });
+    tokenize(
+        &crate::html::decode_entities(title),
+        TITLE_WEIGHT,
+        &mut true,
+        &mut out[0].tokens,
+    );
+    for (i, runs) in crate::html::blocks(html).iter().enumerate() {
+        let mut block = Block::default();
+        let mut start = true;
+        for run in runs {
+            let weight = if run.strong || i == 0 {
+                STRONG_WEIGHT
+            } else {
+                BODY_WEIGHT
+            };
+            tokenize(&run.text, weight, &mut start, &mut block.tokens);
+        }
+        out.push(block);
     }
     out
 }
 
-/// Words of `text`, with `None` for breaks. Sentence starts are marked when
-/// `sentences` (for proper-name detection).
-fn tokens(text: &str, sentences: bool) -> Vec<Option<Token>> {
-    let mut out = Vec::new();
-    let mut start = true;
+/// Add the words of `text` to `out`, with `None` for breaks. `start` says
+/// whether the next word begins a sentence, and carries over between calls
+/// (runs of one block).
+fn tokenize(text: &str, weight: u32, start: &mut bool, out: &mut Vec<Option<Token>>) {
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut Vec<Option<Token>>, start: &mut bool| {
         if word.is_empty() {
@@ -244,7 +257,8 @@ fn tokens(text: &str, sentences: bool) -> Vec<Option<Token>> {
             && !is_stop_word(&lower);
         out.push(ok.then(|| Token {
             surface: w.to_string(),
-            sentence_start: sentences && *start,
+            weight,
+            sentence_start: *start,
         }));
         *start = false;
         word.clear();
@@ -254,133 +268,17 @@ fn tokens(text: &str, sentences: bool) -> Vec<Option<Token>> {
             word.push(c);
             continue;
         }
-        flush(&mut word, &mut out, &mut start);
+        flush(&mut word, out, start);
         // "machine-learning" is a phrase like "machine learning".
         if !c.is_whitespace() && c != '-' {
             // Punctuation breaks phrases; some of it ends sentences.
             out.push(None);
             if matches!(c, '.' | '!' | '?' | ':' | '…' | '"' | '“' | '”') {
-                start = true;
+                *start = true;
             }
         }
     }
-    flush(&mut word, &mut out, &mut start);
-    out
-}
-
-/// HTML as runs of text with their weight: headings, emphasis, links and
-/// the first paragraph weigh more; scripts and styles are skipped. Blocks
-/// (paragraphs, list items, ...) end a run, so phrases don't span them.
-fn weighted_text(html: &str) -> Vec<(String, u32)> {
-    let mut out: Vec<(String, u32)> = Vec::new();
-    let mut text = String::new();
-    let (mut strong, mut skip) = (0usize, 0usize);
-    let mut lead = true;
-    let mut seen = 0usize;
-    let weight = |strong: usize, lead: bool| {
-        if strong > 0 || lead {
-            STRONG_WEIGHT
-        } else {
-            BODY_WEIGHT
-        }
-    };
-    let flush = |text: &mut String, w: u32, out: &mut Vec<(String, u32)>| {
-        if !text.trim().is_empty() {
-            out.push((decode(text), w));
-        }
-        text.clear();
-    };
-    let mut rest = html;
-    while !rest.is_empty() {
-        let Some(open) = rest.find('<') else {
-            if skip == 0 {
-                text.push_str(rest);
-            }
-            break;
-        };
-        if skip == 0 {
-            let chunk = &rest[..open];
-            text.push_str(chunk);
-            seen += chunk.chars().filter(|c| !c.is_whitespace()).count();
-        }
-        let Some(close) = rest[open..].find('>') else {
-            break;
-        };
-        let tag = &rest[open + 1..open + close];
-        rest = &rest[open + close + 1..];
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let before = weight(strong, lead);
-        match name.as_str() {
-            "script" | "style" => {
-                skip = if closing {
-                    skip.saturating_sub(1)
-                } else {
-                    skip + 1
-                };
-            }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "strong" | "b" | "em" | "i" | "a" => {
-                if closing {
-                    strong = strong.saturating_sub(1);
-                } else if !tag.ends_with('/') {
-                    strong += 1;
-                }
-            }
-            _ => {}
-        }
-        let block = matches!(
-            name.as_str(),
-            "p" | "div"
-                | "br"
-                | "li"
-                | "ul"
-                | "ol"
-                | "tr"
-                | "td"
-                | "th"
-                | "table"
-                | "blockquote"
-                | "pre"
-                | "section"
-                | "article"
-                | "hr"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-        );
-        if block && lead && seen > 0 {
-            // The first block with text was the lead.
-            lead = false;
-        }
-        if lead && seen >= LEAD_CHARS {
-            lead = false;
-        }
-        if block || weight(strong, lead) != before {
-            flush(&mut text, before, &mut out);
-        }
-    }
-    let w = weight(strong, lead);
-    flush(&mut text, w, &mut out);
-    out
-}
-
-/// Decode the common entities (enough for counting words).
-fn decode(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&rsquo;", "’")
-        .replace("&amp;", "&")
+    flush(&mut word, out, start);
 }
 
 /// Rank keyword candidates for an entry with `terms`, given each term's
@@ -923,6 +821,38 @@ mod tests {
         assert_eq!(get("track"), None, "scripts are skipped");
         assert_eq!(get("paragraph"), Some(3));
         assert_eq!(get("checker"), Some(7));
+    }
+
+    #[test]
+    fn markup_doesnt_become_words() {
+        let t = terms(
+            "Caf&eacute; news",
+            "<p>don&#x27;t &mdash; caf&eacute;s and caf&eacute;s</p>\
+             <script src=x />\
+             <p>zebra <b>counted words</p><p>plain words</p>",
+        );
+        let get = |w: &str| count(&t, w);
+        for junk in ["x27", "mdash", "eacut", "caf"] {
+            assert_eq!(get(junk), None, "{junk}");
+        }
+        assert_eq!(get("café"), Some(6 + 3 + 3), "title, then the lead twice");
+        assert_eq!(get("zebra"), Some(2), "after a self-closing script");
+        assert_eq!(get("count"), Some(3), "an unclosed <b>...");
+        assert_eq!(get("plain"), Some(2), "...ends with its paragraph");
+    }
+
+    #[test]
+    fn phrases_and_names_flow_through_inline_markup() {
+        let html = "<p>intro</p><p>We use <a href=\"/t\">Tokio</a> for <b>pattern</b> matching. \
+                    Then <a href=\"/t\">Tokio</a> again, and pattern <i>matching</i>.</p>";
+        let t = terms("", html);
+        assert_eq!(count(&t, "pattern match"), Some(6), "across <b> and <i>");
+        let s = surfaces("", html);
+        assert_eq!(
+            s.get("tokio").map(|s| (s.text.as_str(), s.name)),
+            Some(("Tokio", true)),
+            "a name inside links"
+        );
     }
 
     #[test]

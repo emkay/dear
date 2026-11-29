@@ -15,8 +15,9 @@ use regex::Regex;
 
 use crate::config::{TagRule, Tags};
 use crate::db::Db;
+use crate::html::plain_text;
 use crate::keywords;
-use crate::learn::{EXAMPLES_PER_TAG, Model};
+use crate::learn::Model;
 use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_key, tag_name};
 
 /// Categories feeds use for "no category", and other names that say
@@ -466,22 +467,7 @@ impl Tagger {
         {
             return Ok(Arc::clone(model));
         }
-        let docs = db.keyword_docs()?;
-        let examples: Vec<(String, Vec<(String, u32)>)> = db
-            .training_examples(EXAMPLES_PER_TAG)?
-            .into_iter()
-            .map(|(tag, title, content)| (tag, keywords::terms(&title, &content)))
-            .collect();
-        let df = db.term_dfs(
-            examples
-                .iter()
-                .flat_map(|(_, t)| t.iter().map(|(w, _)| w.as_str())),
-        )?;
-        let model = Arc::new(Model::build(
-            &examples,
-            |w| df.get(w).copied().unwrap_or(0),
-            docs,
-        ));
+        let model = Arc::new(Model::from_db(db)?);
         *cache = Some((version, Arc::clone(&model)));
         Ok(model)
     }
@@ -717,33 +703,6 @@ fn compile(rule: &TagRule) -> Result<Rule> {
         fields,
         accept: rule.accept,
     })
-}
-
-/// Cheap HTML to text for matching: drop tags, decode the common entities,
-/// squeeze whitespace. (The reader uses html2text; this only has to be good
-/// enough for patterns.)
-pub fn plain_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                out.push(' ');
-            }
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

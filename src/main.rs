@@ -352,13 +352,12 @@ fn real_main() -> Result<()> {
                 println!("merged {merged} tags into the tags they are the same as");
             }
             let (df, docs) = if tagger.uses_terms() {
-                db.rebuild_term_index(dear::keywords::terms)?
+                db.term_index()?
             } else {
                 Default::default()
             };
-            let lookup = |w: &str| df.get(w).copied().unwrap_or(0);
             let model = if tagger.max_learned() > 0 {
-                dear::learn::Model::from_db(&db, lookup, docs)?
+                dear::learn::Model::from_db(&db)?
             } else {
                 dear::learn::Model::default()
             };

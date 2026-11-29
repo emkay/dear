@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod db;
 pub mod feed;
+pub mod html;
 pub mod keys;
 pub mod keywords;
 pub mod learn;

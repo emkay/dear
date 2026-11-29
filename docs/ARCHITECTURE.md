@@ -27,8 +27,8 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
   or `open_request`. `tui.rs` drains those (starting fetches, opening the
   browser), so key handling is unit tested without a terminal.
 - **Workers never touch the database.** `Refresher` runs a fixed pool of
-  threads that fetch and parse feeds (and count each entry's words for
-  keywords). Results come back over a channel and are stored on the main
+  threads that fetch and parse feeds, run plugins' `on_entries_fetched`, and
+  count each entry's words for keywords. Results come back over a channel and are stored on the main
   thread by `refresh::store`. The `dear refresh` command uses the same pool.
 - **`ui.rs` only reads `App`**, apart from recording the list height for
   paging.
@@ -47,6 +47,7 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
 | `db.rs`       | SQLite schema, migrations, every query |
 | `model.rs`    | Plain data types shared by the others |
 | `feed.rs`     | HTTP (`Fetcher` trait, `ureq`), feed parsing (`feed-rs`) |
+| `html.rs`     | Forgiving HTML scanner: blocks and runs, plain text, entities |
 | `refresh.rs`  | Worker pool, per-host limits, backoff, storing results |
 | `opml.rs`     | OPML import / export |
 | `plugin.rs`   | Plugin trait, registry, built-in plugins |
@@ -73,14 +74,17 @@ Main tables:
   can be recomputed).
 - `entries_fts`: an FTS5 index (contentless, Porter stemming) of titles and
   text, filled from Rust because the HTML is turned into text first.
-- `term_df`: in how many entries each keyword term occurs, for TF-IDF.
-- `counters`: lifetime read count, keyword document count, the version of
-  the keyword counting the stored frequencies came from, and a tag-model
-  version that changes whenever you change tags.
+- `entry_terms`: each entry's keyword terms and weighted counts, stored with
+  the entry (same transaction) and deleted with it. A term's document
+  frequency is a count of its rows, and the documents are all entries, so
+  the numbers can't drift; learned profiles read these instead of
+  re-reading HTML.
+- `counters`: lifetime read count, the version of the keyword counting and
+  of tag keys the stored rows came from, and a tag-model version that
+  changes whenever you change tags.
 
-At open, dear indexes any entries missing from the search index, and
-recounts `term_df` if `keywords::VERSION` changed (so the counts match what
-new entries add and deleted ones take away).
+At open, dear indexes any entries missing from the search index, recounts
+`entry_terms` if `keywords::VERSION` changed, and fills in missing tag keys.
 
 ## Fetching
 
@@ -227,12 +231,17 @@ category, rule, keyword, learned and implied tags it no longer finds, so
   apostrophes; possessives lose their `'s`; words under 3 or over 30
   characters, numbers and stop words are dropped; the rest are stemmed
   (Snowball English, so "runtimes" and "runtime" are one term).
+- HTML is read by `html::blocks`: text in blocks (paragraphs, list items,
+  headings, ...) of runs, emphasised or not. It decodes numeric and named
+  entities, skips comments, scripts and styles (even unclosed or
+  self-closing), and resets emphasis at each block. Search indexing and
+  rules use the same scanner (`html::plain_text`).
 - Weights, in halves: a body word counts 2, a word in a heading, emphasis,
-  link text or the first paragraph 3, a title word 6. Scripts and styles
-  are skipped.
+  link text or the first block 3, a title word 6.
 - Two adjacent kept words form a phrase ("pattern match") when the phrase
   occurs twice or in the title. Stop words, punctuation and block
-  boundaries break phrases; hyphens don't.
+  boundaries break phrases; hyphens and inline markup (a link, bold) don't,
+  and sentences flow through inline markup too, so a name in a link counts.
 - At most 300 terms per entry, by count.
 
 `keywords::rank` scores the terms of a new entry once 20 entries are
@@ -241,6 +250,9 @@ counted: count × idf (`ln(docs / df)`), for terms counting at least 4 and in
 in up to half of all entries; phrases score 1.5×; names (capitalized
 everywhere in the body, at least once mid-sentence) 1.5×. Words in the
 feed's title are skipped.
+
+Terms are counted on the worker after plugins changed the entries, and
+stored with them.
 
 `Tagger::keyword_suggestions` walks the ranking: it skips terms sharing a
 word with one already picked; spells a term as the tag it names, as a
@@ -284,7 +296,8 @@ to `plugin::builtin()`. `on_page` runs on a worker thread.
 With `general.delete_read_after_days`, archived, unstarred entries older
 than that (by publish date, else fetch date) are deleted at TUI start,
 hourly while it runs, after `dear refresh`, and by `dear cleanup`. Their
-feed and guid go to `deleted_entries`, and their words leave `term_df`.
+feed and guid go to `deleted_entries`; their terms, categories and tags go
+with them.
 
 ## Testing
 

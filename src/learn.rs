@@ -53,13 +53,18 @@ impl Model {
     }
 
     /// Build from the examples stored in `db`.
-    pub fn from_db(db: &Db, df: impl Fn(&str) -> u32, docs: u32) -> Result<Self> {
-        let examples: Vec<(String, Vec<(String, u32)>)> = db
-            .training_examples(EXAMPLES_PER_TAG)?
-            .into_iter()
-            .map(|(tag, title, content)| (tag, keywords::terms(&title, &content)))
-            .collect();
-        Ok(Self::build(&examples, df, docs))
+    pub fn from_db(db: &Db) -> Result<Self> {
+        let examples = db.training_examples(EXAMPLES_PER_TAG)?;
+        let df = db.term_dfs(
+            examples
+                .iter()
+                .flat_map(|(_, t)| t.iter().map(|(w, _)| w.as_str())),
+        )?;
+        Ok(Self::build(
+            &examples,
+            |w| df.get(w).copied().unwrap_or(0),
+            db.keyword_docs()?,
+        ))
     }
 
     pub fn is_empty(&self) -> bool {

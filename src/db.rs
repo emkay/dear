@@ -9,11 +9,12 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
+use crate::html::plain_text;
 use crate::model::{
     AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TAG_KEY_VERSION,
     TagInfo, TagSource, TagState, TagSummary, ends_in_acronym, tag_key, tag_name,
 };
-use crate::tagging::{Subject, plain_text};
+use crate::tagging::Subject;
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -190,6 +191,21 @@ CREATE TABLE entry_categories (
 INSERT OR IGNORE INTO entry_categories (entry_id, name)
     SELECT et.entry_id, t.name FROM entry_tags et JOIN tags t ON t.id = et.tag_id
     WHERE et.source = 'category';
+"#,
+    // 18: each entry's keyword terms, stored with it (and gone with it), so
+    // document frequencies are a count of rows and can't drift. Replaces
+    // `term_df` and its document counter; `Db::open` fills it in (see
+    // `recount_terms`).
+    r#"
+CREATE TABLE entry_terms (
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    term     TEXT NOT NULL,
+    count    INTEGER NOT NULL,
+    PRIMARY KEY (entry_id, term)
+) WITHOUT ROWID;
+CREATE INDEX entry_terms_term ON entry_terms (term);
+DROP TABLE term_df;
+DELETE FROM counters WHERE name = 'keyword_docs';
 "#,
 ];
 
@@ -459,48 +475,6 @@ pub fn fts_query(input: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
-/// Take the entries matching `filter` out of the keyword statistics, before
-/// they are deleted, so `term_df` doesn't only ever grow. (Skipped when
-/// keywords were never counted.)
-fn forget_documents<P: rusqlite::Params>(conn: &Connection, filter: &str, params: P) -> Result<()> {
-    let docs: i64 = conn
-        .query_row(
-            "SELECT value FROM counters WHERE name = ?1",
-            [KEYWORD_DOCS],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-    if docs == 0 {
-        return Ok(());
-    }
-    let mut counts: HashMap<String, i64> = HashMap::new();
-    let mut n = 0;
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT title, content FROM entries WHERE {filter}"
-        ))?;
-        let mut rows = stmt.query(params)?;
-        while let Some(r) = rows.next()? {
-            let (title, content): (String, String) = (r.get(0)?, r.get(1)?);
-            for (term, _) in crate::keywords::terms(&title, &content) {
-                *counts.entry(term).or_default() += 1;
-            }
-            n += 1;
-        }
-    }
-    let mut update = conn.prepare("UPDATE term_df SET df = df - ?2 WHERE term = ?1")?;
-    for (term, k) in &counts {
-        update.execute(params![term, k])?;
-    }
-    conn.execute("DELETE FROM term_df WHERE df <= 0", [])?;
-    conn.execute(
-        "UPDATE counters SET value = MAX(value - ?2, 0) WHERE name = ?1",
-        params![KEYWORD_DOCS, n],
-    )?;
-    Ok(())
-}
-
 /// Remove tags nothing uses any more. Tags with only rejected suggestions
 /// are kept, so the rejection is remembered, and so are muted tags.
 fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
@@ -672,14 +646,14 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
      FROM entries e JOIN feeds f ON f.id = e.feed_id";
 
 const LIFETIME_READ: &str = "lifetime_read";
-const KEYWORD_DOCS: &str = "keyword_docs";
-/// The `keywords::VERSION` the stored frequencies were counted with.
+/// The `keywords::VERSION` the stored `entry_terms` were counted with.
 const TERMS_VERSION: &str = "keyword_terms_version";
 /// The `model::TAG_KEY_VERSION` stored tag keys were computed with.
 const TAG_KEYS: &str = "tag_key_version";
 /// Most tag suggestions stored per entry at a time.
 const MAX_SUGGESTIONS: usize = 50;
 const SEARCH_INSERT: &str = "INSERT INTO entries_fts (rowid, title, body) VALUES (?1, ?2, ?3)";
+const INSERT_TERM: &str = "INSERT INTO entry_terms (entry_id, term, count) VALUES (?1, ?2, ?3)";
 /// Bumped whenever the user changes tags, so learned profiles are rebuilt.
 const TAG_MODEL_VERSION: &str = "tag_model_version";
 
@@ -712,21 +686,41 @@ impl Db {
     /// Add entries missing from the search index (on every open; cheap when
     /// none are missing). Under the write lock, so two dear processes don't
     /// both do it.
-    /// Recount keyword document frequencies when `keywords::terms` changed
-    /// since they were counted (see `keywords::VERSION`), so stored counts
-    /// match what new entries add and deleted ones take away.
+    /// Recount every entry's terms when `keywords::terms` changed since they
+    /// were counted (see `keywords::VERSION`), so old and new entries are
+    /// counted alike.
     fn recount_terms(&self) -> Result<()> {
         if self.counter(TERMS_VERSION)? == crate::keywords::VERSION {
             return Ok(());
         }
-        if self.keyword_docs()? > 0 {
-            self.rebuild_term_index(crate::keywords::terms)?;
+        // Count outside the write lock: it's the slow part.
+        let mut counted: Vec<(i64, Vec<(String, u32)>)> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, title, content FROM entries")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (title, content): (String, String) = (r.get(1)?, r.get(2)?);
+                counted.push((r.get(0)?, crate::keywords::terms(&title, &content)));
+            }
         }
-        self.conn.execute(
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM entry_terms", [])?;
+        {
+            let mut insert = tx.prepare(INSERT_TERM)?;
+            for (id, terms) in &counted {
+                for (term, n) in terms {
+                    insert.execute(params![id, term, n])?;
+                }
+            }
+        }
+        tx.execute(
             "INSERT INTO counters (name, value) VALUES (?1, ?2) \
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             params![TERMS_VERSION, crate::keywords::VERSION],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -845,7 +839,6 @@ impl Db {
 
     pub fn delete_feed(&self, id: i64) -> Result<()> {
         let tx = self.write_tx()?;
-        forget_documents(&tx, "feed_id = ?1", [id])?;
         let n = tx.execute("DELETE FROM feeds WHERE id = ?1", [id])?;
         if n == 0 {
             bail!("no feed with id {id}");
@@ -1445,6 +1438,7 @@ impl Db {
             let mut category = tx.prepare(
                 "INSERT OR IGNORE INTO entry_categories (entry_id, name) VALUES (?1, ?2)",
             )?;
+            let mut term = tx.prepare(INSERT_TERM)?;
             let now = ts(&Utc::now());
             for (i, e) in entries.iter().enumerate() {
                 let n = stmt.execute(params![
@@ -1463,6 +1457,17 @@ impl Db {
                     for name in e.categories.iter().take(MAX_SUGGESTIONS) {
                         category.execute(params![id, name])?;
                     }
+                    // Counted by the fetch worker; here when it wasn't.
+                    let counted;
+                    let terms = if e.terms.is_empty() {
+                        counted = crate::keywords::terms(&e.title, &e.content);
+                        &counted
+                    } else {
+                        &e.terms
+                    };
+                    for (t, n) in terms {
+                        term.execute(params![id, t, n])?;
+                    }
                     inserted.push(i);
                 }
             }
@@ -1471,48 +1476,19 @@ impl Db {
         Ok(inserted)
     }
 
-    /// Count new documents for keyword document frequencies: each distinct
-    /// term of each document adds one.
-    pub fn add_documents<'a>(
-        &self,
-        docs: impl IntoIterator<Item = &'a [(String, u32)]>,
-    ) -> Result<()> {
-        let tx = self.write_tx()?;
-        let mut n = 0;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO term_df (term, df) VALUES (?1, 1) \
-                 ON CONFLICT (term) DO UPDATE SET df = df + 1",
-            )?;
-            for terms in docs {
-                for (term, _) in terms {
-                    stmt.execute([term])?;
-                }
-                n += 1;
-            }
-        }
-        if n > 0 {
-            tx.execute(
-                "INSERT INTO counters (name, value) VALUES (?1, ?2) \
-                 ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
-                params![KEYWORD_DOCS, n],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Document frequencies of `terms` (absent terms are left out).
+    /// Document frequencies of `terms`: how many stored entries have each
+    /// (absent terms are left out).
     pub fn term_dfs<'a>(
         &self,
         terms: impl IntoIterator<Item = &'a str>,
     ) -> Result<HashMap<String, u32>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT df FROM term_df WHERE term = ?1")?;
+            .prepare_cached("SELECT COUNT(*) FROM entry_terms WHERE term = ?1")?;
         let mut out = HashMap::new();
         for term in terms {
-            if let Some(df) = stmt.query_row([term], |r| r.get(0)).optional()? {
+            let df: u32 = stmt.query_row([term], |r| r.get(0))?;
+            if df > 0 {
                 out.insert(term.to_string(), df);
             }
         }
@@ -1525,12 +1501,15 @@ impl Db {
         self.counter(TAG_MODEL_VERSION)
     }
 
-    /// Examples for learned suggestions: `(tag, title, content)` for entries
-    /// with each tag, the most recent `per_tag` per tag. Entries count when
-    /// the tag was accepted on them, or through their feed if the tag is on
-    /// at least two feeds: a tag on one feed only describes that feed's
-    /// style, and would just suggest "looks like that feed".
-    pub fn training_examples(&self, per_tag: usize) -> Result<Vec<(String, String, String)>> {
+    /// Examples for learned suggestions: `(tag, terms)` for entries with
+    /// each tag, the most recent `per_tag` per tag. Entries count when the
+    /// tag was accepted on them, or through their feed if the tag is on at
+    /// least two feeds: a tag on one feed only describes that feed's style,
+    /// and would just suggest "looks like that feed".
+    pub fn training_examples(
+        &self,
+        per_tag: usize,
+    ) -> Result<Vec<(String, crate::keywords::Terms)>> {
         let mut stmt = self.conn.prepare(
             "WITH examples (tag_id, entry_id) AS ( \
                SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
@@ -1539,57 +1518,48 @@ impl Db {
                UNION \
                SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted'), \
              ranked AS ( \
-               SELECT t.name AS tag, e.title, e.content, ROW_NUMBER() OVER ( \
+               SELECT t.name AS tag, e.id AS entry_id, ROW_NUMBER() OVER ( \
                  PARTITION BY x.tag_id ORDER BY e.published DESC, e.id DESC) AS n \
                FROM examples x JOIN tags t ON t.id = x.tag_id JOIN entries e ON e.id = x.entry_id) \
-             SELECT tag, title, content FROM ranked WHERE n <= ?1",
+             SELECT tag, entry_id FROM ranked WHERE n <= ?1",
         )?;
-        let rows = stmt.query_map([i64::try_from(per_tag).unwrap_or(i64::MAX)], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let examples: Vec<(String, i64)> = stmt
+            .query_map([i64::try_from(per_tag).unwrap_or(i64::MAX)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut terms = self.conn.prepare_cached(
+            "SELECT term, count FROM entry_terms WHERE entry_id = ?1 ORDER BY term",
+        )?;
+        examples
+            .into_iter()
+            .map(|(tag, id)| {
+                let t = terms
+                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((tag, t))
+            })
+            .collect()
     }
 
-    /// How many documents the keyword frequencies are over.
+    /// How many entries keyword frequencies are over: all stored ones.
     pub fn keyword_docs(&self) -> Result<u32> {
-        Ok(u32::try_from(self.counter(KEYWORD_DOCS)?).unwrap_or(u32::MAX))
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
-    /// Recount keyword document frequencies from every stored entry, using
-    /// `terms` to count each one. Returns the frequencies and the number of
-    /// documents (for `dear retag`).
-    pub fn rebuild_term_index(
-        &self,
-        terms: impl Fn(&str, &str) -> Vec<(String, u32)>,
-    ) -> Result<(HashMap<String, u32>, u32)> {
-        let tx = self.write_tx()?;
-        let mut df: HashMap<String, u32> = HashMap::new();
-        let mut docs = 0u32;
-        {
-            let mut stmt = tx.prepare("SELECT title, content FROM entries")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let (title, content): (String, String) = (r.get(0)?, r.get(1)?);
-                for (term, _) in terms(&title, &content) {
-                    *df.entry(term).or_default() += 1;
-                }
-                docs += 1;
-            }
-        }
-        tx.execute("DELETE FROM term_df", [])?;
-        {
-            let mut insert = tx.prepare("INSERT INTO term_df (term, df) VALUES (?1, ?2)")?;
-            for (term, n) in &df {
-                insert.execute(params![term, n])?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
-             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-            params![KEYWORD_DOCS, docs],
-        )?;
-        tx.commit()?;
-        Ok((df, docs))
+    /// Every term's document frequency, and the number of documents (for
+    /// `dear retag`).
+    pub fn term_index(&self) -> Result<(HashMap<String, u32>, u32)> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT term, COUNT(*) FROM entry_terms GROUP BY term")?;
+        let df = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((df, self.keyword_docs()?))
     }
 
     /// Delete archived, unstarred entries older than `cutoff` (by publish
@@ -1608,7 +1578,6 @@ impl Db {
             ),
             [&cutoff],
         )?;
-        forget_documents(&tx, OLD_READ, [&cutoff])?;
         let n = tx.execute(&format!("DELETE FROM entries WHERE {OLD_READ}"), [&cutoff])?;
         tx.commit()?;
         Ok(n)
@@ -2068,15 +2037,15 @@ mod tests {
         };
         db.insert_entries(a.id, &[doc("a1"), doc("a2")]).unwrap();
         db.insert_entries(b.id, &[doc("b1")]).unwrap();
-        let (df, docs) = db.rebuild_term_index(crate::keywords::terms).unwrap();
-        assert_eq!((df["zebra"], docs), (3, 3));
+        let (df, docs) = db.term_index().unwrap();
+        assert_eq!((df["zebra"], docs), (3, 3), "counted as they're stored");
         db.delete_feed(a.id).unwrap();
         assert_eq!(db.term_dfs(["zebra"]).unwrap()["zebra"], 1);
         assert_eq!(db.keyword_docs().unwrap(), 1);
         db.delete_feed(b.id).unwrap();
         assert!(
             db.term_dfs(["zebra"]).unwrap().is_empty(),
-            "zero counts are removed"
+            "gone with their entries"
         );
         assert_eq!(db.keyword_docs().unwrap(), 0);
     }
@@ -2892,7 +2861,8 @@ mod tests {
         )
         .unwrap();
         // Counted by an older dear, which didn't stem.
-        db.add_documents([[("runtimes".to_string(), 1)].as_slice()])
+        db.conn
+            .execute("UPDATE entry_terms SET term = 'runtimes'", [])
             .unwrap();
         db.conn
             .execute("DELETE FROM counters WHERE name = ?1", [TERMS_VERSION])
@@ -3209,7 +3179,7 @@ mod tests {
             .training_examples(10)
             .unwrap()
             .into_iter()
-            .map(|(t, _, _)| t)
+            .map(|(t, _)| t)
             .collect();
         tags.sort();
         assert_eq!(
