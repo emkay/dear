@@ -117,8 +117,13 @@ dear tries to be a polite client:
 - Failures back off (5 minutes, doubling, up to a day); `429` / `503`
   `Retry-After` is honoured. Auto-refresh skips feeds that are backing off;
   a manual refresh retries them.
+- A host answering `429` / `503` gets no more requests for a while
+  (`Retry-After`, else 15 minutes): its other queued feeds are reported
+  throttled without a request, and back off the same way.
 - `410 Gone` marks a feed gone; it's skipped until you refresh it by hand.
-  Permanent redirects update the stored URL.
+  Permanent redirects update the stored URL (and keep the new URL's
+  validators). A URL the server only writes differently
+  (`https://example.com` and `https://example.com/`) isn't a move.
 - Requests identify as `dear/<version>`.
 
 Auto-refresh results stay out of the status line unless something happened.
@@ -149,7 +154,7 @@ The `page-metadata` plugin asks for each new entry's article page. Pages go
 through the same pool (feeds first, one request per host); at most 20 per
 feed refresh and none on a feed's first fetch (its backlog); only the first
 2 MB is read; redirects must stay on the page's host; and a host answering
-`429` / `503` gets no more page requests for a while.
+`429` / `503` gets no more requests for a while (see above).
 
 ## Search
 
@@ -211,8 +216,10 @@ only for new entries):
    vector of up to 100 recent entries with it (tagged by you, or through its
    feeds if it's on at least two). New entries whose cosine similarity to a
    profile is at least 0.25 get that tag. A tag needs 3 examples. Automatic
-   tags are not examples, so dear's guesses don't teach it more of the same.
-   Profiles are cached until the tag-model version changes.
+   tags are not examples, so dear's guesses don't teach it more of the same;
+   nor are tags an `accept = true` rule applied (they are the rule's, not
+   yours). Profiles are cached until the tag-model version changes (you
+   changed tags) or 50 entries arrived since they were built.
 
 `Tagger::finish` then tidies the entry's list: aliases are replaced; junk is
 dropped unless a rule produced it (built-in names like "Uncategorized", your
@@ -249,7 +256,8 @@ category, rule, keyword, learned and implied tags it no longer finds, so
 
 - Words are split on anything but letters, digits, `+`, `#` and
   apostrophes; possessives lose their `'s`; words under 3 or over 30
-  characters, numbers and stop words are dropped; the rest are stemmed
+  characters, numbers and stop words (and words stemming like one, so
+  "updated" goes with "update") are dropped; the rest are stemmed
   (Snowball English, so "runtimes" and "runtime" are one term).
 - HTML is read by `html::blocks`: text in blocks (paragraphs, list items,
   headings, ...) of runs, emphasised or not. It decodes numeric and named
@@ -273,6 +281,13 @@ feed's title are skipped.
 
 Terms are counted on the worker after plugins changed the entries, and
 stored with them.
+
+A term names a tag in use (`tagging::Known`) only if the entry spells it as
+that tag (by `tag_key`): stems are loose, and "universities" shares
+"univers" with the tag "Universe". Tags whose names have words a term
+can't ("The Verge", "AI Safety") are known by their other words, when the
+entry has the whole name; a tag spelled exactly as the term wins over
+those.
 
 `Tagger::keyword_suggestions` walks the ranking: it skips terms sharing a
 word with one already picked; spells a term as the tag it names, as a
@@ -317,7 +332,10 @@ With `general.delete_read_after_days`, archived, unstarred entries older
 than that (by publish date, else fetch date) are deleted at TUI start,
 hourly while it runs, after `dear refresh`, and by `dear cleanup`. Their
 feed and guid go to `deleted_entries`; their terms, categories and tags go
-with them.
+with them, and tags nothing else has are pruned. A deleted entry's record
+is dropped once its feed no longer lists it and it is over 30 days old
+(`Db::forget_deleted`, on each successful fetch), so the table doesn't grow
+forever.
 
 ## Testing
 

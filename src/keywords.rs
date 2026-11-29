@@ -14,7 +14,7 @@ use rust_stemmers::{Algorithm, Stemmer};
 pub const MIN_DOCS: u32 = 20;
 /// Bumped whenever `terms` changes what it counts, so stored terms are
 /// recounted (see `Db::open`).
-pub const VERSION: i64 = 3;
+pub const VERSION: i64 = 4;
 
 /// What one occurrence of a word counts for: in the body, in a heading,
 /// emphasis, link text or the first paragraph (half again), and in the
@@ -409,9 +409,14 @@ pub fn cosine(a: &Vector, b: &Vector) -> f64 {
         .sum()
 }
 
+/// A stop word, or a form of one ("updated", "tips"): stems are compared
+/// too, so the list needn't spell out every ending.
 fn is_stop_word(w: &str) -> bool {
-    STOP_WORDS.binary_search(&w).is_ok()
+    STOP_WORDS.binary_search(&w).is_ok() || STOP_STEMS.contains(&stem(w))
 }
+
+static STOP_STEMS: LazyLock<std::collections::HashSet<String>> =
+    LazyLock::new(|| STOP_WORDS.iter().map(|w| stem(w)).collect());
 
 /// Common English words, plus words that are noise in web articles and
 /// their titles ("tips", "weekly", "update"). Sorted (checked by a test) for

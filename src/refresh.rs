@@ -23,13 +23,17 @@ use crate::tagging::{Subject, Tagger};
 
 pub type FetchResult = Result<Response<ParsedFeed>>;
 
+/// How long a deleted entry is remembered, at least, after which it is
+/// forgotten once its feed no longer lists it.
+const TOMBSTONE_AGE: TimeDelta = TimeDelta::days(30);
+
 /// Most article pages fetched for one feed refresh.
 pub const MAX_PAGES: usize = 20;
 
-/// How long a host that throttles page requests gets no more of them,
-/// when it doesn't say (`Retry-After`), and the most it can ask for.
-const PAGE_BACKOFF: Duration = Duration::from_secs(15 * 60);
-const MAX_PAGE_BACKOFF: Duration = Duration::from_secs(24 * 3600);
+/// How long a host that throttles a request (429 / 503) gets no more, when
+/// it doesn't say (`Retry-After`), and the most it can ask for.
+const HOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAX_HOST_BACKOFF: Duration = Duration::from_secs(24 * 3600);
 
 /// An article page to fetch for a new entry (for plugins that want pages).
 #[derive(Debug, Clone, PartialEq)]
@@ -70,29 +74,30 @@ pub enum Done {
 struct Queue {
     pending: VecDeque<Job>,
     busy_hosts: HashMap<String, usize>,
-    /// Hosts that throttled a page request, and until when their pages
-    /// are skipped. Pages are queued one at a time, so pages queued after
-    /// the throttled response must be skipped too, not just those waiting.
-    throttled_pages: HashMap<String, Instant>,
+    /// Hosts that throttled a request, and until when their feeds and
+    /// pages are skipped. Jobs queued after the throttled response are
+    /// skipped too, not just those waiting.
+    throttled: HashMap<String, Instant>,
     closed: bool,
 }
 
 impl Queue {
-    /// Whether pages from `host` are skipped at `now`. Forgets expired hosts.
-    fn pages_throttled(&mut self, host: &str, now: Instant) -> bool {
-        match self.throttled_pages.get(host) {
-            Some(&until) if until > now => true,
+    /// How long jobs for `host` are still skipped at `now`, if they are.
+    /// Forgets expired hosts.
+    fn throttled_for(&mut self, host: &str, now: Instant) -> Option<Duration> {
+        match self.throttled.get(host) {
+            Some(&until) if until > now => Some(until - now),
             Some(_) => {
-                self.throttled_pages.remove(host);
-                false
+                self.throttled.remove(host);
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn throttle_pages(&mut self, host: &str, now: Instant, retry_after: Option<Duration>) {
-        let wait = retry_after.unwrap_or(PAGE_BACKOFF).min(MAX_PAGE_BACKOFF);
-        self.throttled_pages.insert(host.to_string(), now + wait);
+    fn throttle(&mut self, host: &str, now: Instant, retry_after: Option<Duration>) {
+        let wait = retry_after.unwrap_or(HOST_BACKOFF).min(MAX_HOST_BACKOFF);
+        self.throttled.insert(host.to_string(), now + wait);
     }
 }
 
@@ -238,13 +243,25 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
                 let next = next_job(&queue.pending, &queue.busy_hosts, shared.per_host);
                 if let Some(i) = next {
                     let job = queue.pending.remove(i).expect("index from position");
-                    if let Kind::Page(page) = &job.kind
-                        && queue.pages_throttled(&job.host, Instant::now())
-                    {
-                        // Reported back without a request; look for more work.
-                        let skipped = Done::Page {
-                            job: page.clone(),
-                            result: Err(anyhow!("skipped: {} asked us to slow down", job.host)),
+                    if let Some(wait) = queue.throttled_for(&job.host, Instant::now()) {
+                        // Reported back without a request; look for more
+                        // work. A feed is throttled like the one that was
+                        // (so it waits for the host too).
+                        let skipped = match job.kind {
+                            Kind::Feed(feed) => Done::Feed {
+                                result: Ok(Response {
+                                    status: Status::Throttled {
+                                        retry_after: Some(wait),
+                                    },
+                                    url: feed.url.clone(),
+                                    permanent: true,
+                                }),
+                                feed: Box::new(feed),
+                            },
+                            Kind::Page(page) => Done::Page {
+                                job: page,
+                                result: Err(anyhow!("skipped: {} asked us to slow down", job.host)),
+                            },
                         };
                         if tx.send(skipped).is_err() {
                             return; // nobody is listening any more
@@ -274,7 +291,17 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
             },
         };
         let throttled = match &done {
-            Done::Page { result: Err(e), .. } => e.downcast_ref::<Throttled>(),
+            Done::Page { result: Err(e), .. } => {
+                e.downcast_ref::<Throttled>().map(|t| t.retry_after)
+            }
+            Done::Feed {
+                result:
+                    Ok(Response {
+                        status: Status::Throttled { retry_after },
+                        ..
+                    }),
+                ..
+            } => Some(*retry_after),
             _ => None,
         };
         {
@@ -285,10 +312,10 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
                     queue.busy_hosts.remove(&host);
                 }
             }
-            // A host that throttles pages gets no more page requests for a
-            // while; skipped pages still report back.
-            if let Some(t) = throttled {
-                queue.throttle_pages(&host, Instant::now(), t.retry_after);
+            // A host that throttles gets no more requests for a while;
+            // skipped jobs still report back.
+            if let Some(retry_after) = throttled {
+                queue.throttle(&host, Instant::now(), retry_after);
             }
         }
         shared.changed.notify_all();
@@ -522,6 +549,12 @@ pub fn store(
                     }
                 }
             }
+            // Deleted entries the feed has stopped listing can't come back,
+            // so their tombstones can go (a month on, in case it lists them
+            // again).
+            let listed: std::collections::HashSet<&str> =
+                entries.iter().map(|e| e.guid.as_str()).collect();
+            db.forget_deleted(feed.id, &listed, now - TOMBSTONE_AGE)?;
             db.record_success(
                 feed.id,
                 body.title.as_deref(),
@@ -588,6 +621,8 @@ pub fn refresh_feed(
 mod tests {
     use super::*;
     use crate::feed::SAMPLE_RSS;
+    use crate::model::NewEntry;
+    use crate::tagging::MODEL_STALE_AFTER;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -729,17 +764,26 @@ mod tests {
 
         let ok = || Status::Ok {
             body: SAMPLE_RSS.as_bytes().to_vec(),
-            etag: None,
+            etag: Some("v1".to_string()),
             last_modified: None,
         };
         let old = db.add_feed("http://old.example/rss", "").unwrap();
         let r = store_status(&mut db, &old, ok(), "https://new.example/rss", true);
         assert_eq!(r.moved_to.as_deref(), Some("https://new.example/rss"));
         assert!(r.describe().ends_with("moved to https://new.example/rss"));
+        let moved = db.feed(old.id).unwrap().unwrap();
+        assert_eq!(moved.url, "https://new.example/rss");
         assert_eq!(
-            db.feed(old.id).unwrap().unwrap().url,
-            "https://new.example/rss"
+            moved.etag.as_deref(),
+            Some("v1"),
+            "the new URL's validators"
         );
+
+        // A URL only written differently by the server isn't a move.
+        let bare = db.add_feed("https://bare.example", "").unwrap();
+        let r = store_status(&mut db, &bare, ok(), "https://bare.example/", true);
+        assert_eq!(r.moved_to, None);
+        assert_eq!(db.feed(bare.id).unwrap().unwrap().url, bare.url);
 
         let temp = db.add_feed("http://temp.example/rss", "").unwrap();
         let r = store_status(&mut db, &temp, ok(), "https://elsewhere.example/rss", false);
@@ -939,10 +983,26 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &tagger.model(&db).unwrap()), "cached");
         let f = db.add_feed("u", "").unwrap();
         db.set_feed_tags(f.id, &["x".into()]).unwrap();
-        assert!(
-            !Arc::ptr_eq(&first, &tagger.model(&db).unwrap()),
-            "rebuilt after a tag change"
-        );
+        let second = tagger.model(&db).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "rebuilt after a tag change");
+
+        // New entries (examples, through their feed's tags) rebuild it once
+        // enough have arrived.
+        let mut db = db;
+        let entries = |range: std::ops::Range<i64>| -> Vec<NewEntry> {
+            range
+                .map(|i| NewEntry {
+                    guid: format!("g{i}"),
+                    title: format!("entry {i}"),
+                    ..NewEntry::default()
+                })
+                .collect()
+        };
+        db.insert_entries(f.id, &entries(0..MODEL_STALE_AFTER - 1))
+            .unwrap();
+        assert!(Arc::ptr_eq(&second, &tagger.model(&db).unwrap()), "not yet");
+        db.insert_entries(f.id, &entries(100..102)).unwrap();
+        assert!(!Arc::ptr_eq(&second, &tagger.model(&db).unwrap()));
     }
 
     #[test]
@@ -1095,23 +1155,79 @@ mod tests {
     }
 
     #[test]
-    fn page_throttling_expires() {
+    fn host_throttling_expires() {
         let mut q = Queue::default();
         let now = Instant::now();
-        assert!(!q.pages_throttled("a", now));
-        q.throttle_pages("a", now, None);
-        assert!(q.pages_throttled("a", now + PAGE_BACKOFF - Duration::from_secs(1)));
-        assert!(!q.pages_throttled("b", now), "other hosts unaffected");
-        assert!(!q.pages_throttled("a", now + PAGE_BACKOFF));
-        assert!(q.throttled_pages.is_empty(), "expired hosts are forgotten");
+        assert_eq!(q.throttled_for("a", now), None);
+        q.throttle("a", now, None);
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            q.throttled_for("a", now + HOST_BACKOFF - second),
+            Some(second)
+        );
+        assert_eq!(q.throttled_for("b", now), None, "other hosts unaffected");
+        assert_eq!(q.throttled_for("a", now + HOST_BACKOFF), None);
+        assert!(q.throttled.is_empty(), "expired hosts are forgotten");
 
-        q.throttle_pages("a", now, Some(Duration::from_secs(5)));
-        assert!(
-            !q.pages_throttled("a", now + Duration::from_secs(5)),
+        q.throttle("a", now, Some(Duration::from_secs(5)));
+        assert_eq!(
+            q.throttled_for("a", now + Duration::from_secs(5)),
+            None,
             "Retry-After"
         );
-        q.throttle_pages("a", now, Some(Duration::from_secs(365 * 24 * 3600)));
-        assert!(!q.pages_throttled("a", now + MAX_PAGE_BACKOFF), "capped");
+        q.throttle("a", now, Some(Duration::from_secs(365 * 24 * 3600)));
+        assert_eq!(q.throttled_for("a", now + MAX_HOST_BACKOFF), None, "capped");
+    }
+
+    #[test]
+    fn a_throttling_host_gets_no_more_feed_requests() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fetcher = {
+            let hits = Arc::clone(&hits);
+            FnFetcher(move |r: &Request<'_>| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Ok(Response {
+                    status: Status::Throttled {
+                        retry_after: Some(Duration::from_secs(600)),
+                    },
+                    url: r.url.into(),
+                    permanent: true,
+                })
+            })
+        };
+        let refresher = Refresher::new(Arc::new(fetcher), Arc::default(), 1, 1);
+        let mut db = Db::open_in_memory().unwrap();
+        for i in 0..3 {
+            refresher.spawn(
+                db.add_feed(&format!("https://slow.example/{i}"), "")
+                    .unwrap(),
+            );
+        }
+        let now = Utc::now();
+        for _ in 0..3 {
+            let Some(Done::Feed { feed, result }) = refresher.recv() else {
+                panic!("expected feeds");
+            };
+            let report = store(
+                &mut db,
+                &Registry::default(),
+                &Tagger::default(),
+                &feed,
+                result,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+            let Outcome::Failed { retry_at, .. } = report.outcome else {
+                panic!("throttled: {:?}", report.outcome);
+            };
+            assert!((retry_at - now).num_minutes() >= 9, "waits for the host");
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "only the first was requested"
+        );
     }
 
     #[test]

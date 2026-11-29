@@ -103,11 +103,108 @@ impl<'a> Subject<'a> {
 }
 
 /// Tags in use, by the term they'd be as a keyword (see
-/// `keywords::term_key`), with their names: a keyword naming one scores
-/// higher and takes the tag's spelling. Longer names (three words or more)
-/// aren't terms, but a keyword that is part of one becomes that tag when the
-/// entry has the whole name.
-pub type Known = HashMap<String, String>;
+/// `keywords::term_key`): a keyword naming one scores higher and takes the
+/// tag's spelling. Longer names (three words or more) aren't terms, but a
+/// keyword that is part of one becomes that tag when the entry has the
+/// whole name.
+#[derive(Debug, Default)]
+pub struct Known {
+    terms: HashMap<String, Vec<KnownTag>>,
+    /// Names of three words or more, by `term_key`, with the tag.
+    long: Vec<(String, String)>,
+}
+
+/// A tag a term may name, and how the entry has to write it for that.
+#[derive(Debug)]
+struct KnownTag {
+    tag: String,
+    /// Stems are loose ("universities" and "universe" share one), so the
+    /// entry's spelling of the term must be this one (by `tag_key`)...
+    spelled: String,
+    /// ...or, for a name with words a keyword can't have ("The Verge", "AI
+    /// Safety", known by the rest), the entry must have the whole name
+    /// (its `term_key`).
+    whole: Option<String>,
+}
+
+impl Known {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Know `spelling` (a tag's name, or an alias of it) as naming `tag`.
+    fn add(&mut self, spelling: &str, tag: &str) {
+        let key = keywords::term_key(spelling);
+        if key.is_empty() {
+            return;
+        }
+        if key.split(' ').count() > 2 {
+            self.long.push((key.clone(), tag.to_string()));
+        } else {
+            self.terms.entry(key.clone()).or_default().push(KnownTag {
+                tag: tag.to_string(),
+                spelled: tag_key(spelling),
+                whole: None,
+            });
+        }
+        let kept: Vec<String> = keywords::words(spelling).collect();
+        let rest = kept.join(" ");
+        if (1..=2).contains(&kept.len()) && rest != key {
+            self.terms.entry(rest).or_default().push(KnownTag {
+                tag: tag.to_string(),
+                spelled: String::new(),
+                whole: Some(key),
+            });
+        }
+    }
+
+    /// The tag `term` names in the entry `analysis` is of, if any: one
+    /// spelled as the entry spells the term, else one whose whole name the
+    /// entry has.
+    pub fn tag(&self, term: &str, analysis: &keywords::Analysis) -> Option<&str> {
+        let candidates = self.terms.get(term)?;
+        let spelled = analysis.surfaces.get(term).map(|s| tag_key(&s.text));
+        let exact = candidates
+            .iter()
+            .find(|k| k.whole.is_none() && spelled.as_deref() == Some(k.spelled.as_str()));
+        exact
+            .or_else(|| {
+                candidates.iter().find(|k| {
+                    k.whole
+                        .as_ref()
+                        .is_some_and(|w| analysis.text.contains(&format!(" {w} ")))
+                })
+            })
+            .map(|k| k.tag.as_str())
+    }
+
+    /// The longest tag of three words or more that `term` is part of and
+    /// the entry (stemmed `text`, see `Analysis`) contains whole.
+    fn longer(&self, term: &str, text: &str) -> Option<&str> {
+        let words: Vec<&str> = term.split(' ').collect();
+        self.long
+            .iter()
+            .filter(|(key, _)| {
+                let k: Vec<&str> = key.split(' ').collect();
+                k.windows(words.len()).any(|w| w == words.as_slice())
+                    && text.contains(&format!(" {key} "))
+            })
+            .max_by_key(|(key, name)| (key.len(), std::cmp::Reverse(name.as_str())))
+            .map(|(_, name)| name.as_str())
+    }
+}
+
+/// What a learned model was built from: the user's tags (by
+/// `Db::tag_model_version`) and the entries up to `newest_entry`.
+#[derive(Debug, Clone, Copy)]
+struct ModelStamp {
+    version: i64,
+    newest_entry: i64,
+}
+
+/// New entries after which the learned model is rebuilt even if no tag
+/// changed.
+pub(crate) const MODEL_STALE_AFTER: i64 = 50;
 
 pub struct Tagger {
     categories: bool,
@@ -122,8 +219,8 @@ pub struct Tagger {
     implies: HashMap<String, Vec<String>>,
     /// `tag_key`s of tags never applied automatically.
     ignore: HashSet<String>,
-    /// Learned profiles, and the `Db::tag_model_version` they were built at.
-    model: Mutex<Option<(i64, Arc<Model>)>>,
+    /// Learned profiles, and what they were built from.
+    model: Mutex<Option<(ModelStamp, Arc<Model>)>>,
 }
 
 impl Default for Tagger {
@@ -320,14 +417,11 @@ impl Tagger {
         let mut known = Known::new();
         for name in tag_names {
             let name = self.canonical(name).unwrap_or_else(|| name.clone());
-            known.insert(keywords::term_key(&name), name);
+            known.add(&name, &name);
         }
         for (alias, tag) in &self.aliases {
-            known
-                .entry(keywords::term_key(alias))
-                .or_insert_with(|| tag.clone());
+            known.add(alias, tag);
         }
-        known.retain(|k, _| !k.is_empty());
         known
     }
 
@@ -405,7 +499,7 @@ impl Tagger {
             df,
             docs,
             &exclude,
-            |t| known.contains_key(t),
+            |t| known.tag(t, analysis).is_some(),
             |t| {
                 if spellings.get(t).is_some_and(|s| s.name) {
                     1.5
@@ -414,20 +508,6 @@ impl Tagger {
                 }
             },
         );
-        let text = &analysis.text;
-        let longer = |term: &str| -> Option<&String> {
-            let words: Vec<&str> = term.split(' ').collect();
-            known
-                .iter()
-                .filter(|(key, _)| key.split(' ').count() > 2)
-                .filter(|(key, _)| {
-                    let k: Vec<&str> = key.split(' ').collect();
-                    k.windows(words.len()).any(|w| w == words.as_slice())
-                        && text.contains(&format!(" {key} "))
-                })
-                .max_by_key(|(key, name)| (key.len(), std::cmp::Reverse(name.as_str())))
-                .map(|(_, name)| name)
-        };
         let mut used: Vec<&str> = Vec::new();
         let mut out: Vec<Suggestion> = Vec::new();
         for term in &ranked {
@@ -438,11 +518,11 @@ impl Tagger {
                 continue;
             }
             let tag = known
-                .get(term)
-                .or_else(|| longer(term))
-                .or_else(|| spellings.get(term).map(|s| &s.text))
+                .tag(term, analysis)
+                .or_else(|| known.longer(term, &analysis.text))
+                .or_else(|| spellings.get(term).map(|s| s.text.as_str()))
                 .unwrap_or(term)
-                .clone();
+                .to_string();
             if boilerplate(&tag) || out.iter().any(|s| s.tag == tag) {
                 continue;
             }
@@ -457,17 +537,22 @@ impl Tagger {
     }
 
     /// The learned model, rebuilt from `db` when the user's tags changed
-    /// since it was last built (cheap to call otherwise).
+    /// since it was last built, or `MODEL_STALE_AFTER` entries arrived
+    /// (entries of tagged feeds are examples too). Cheap to call otherwise.
     pub fn model(&self, db: &Db) -> Result<Arc<Model>> {
-        let version = db.tag_model_version()?;
+        let now = ModelStamp {
+            version: db.tag_model_version()?,
+            newest_entry: db.newest_entry_id()?,
+        };
         let mut cache = self.model.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((v, model)) = cache.as_ref()
-            && *v == version
+        if let Some((built, model)) = cache.as_ref()
+            && built.version == now.version
+            && now.newest_entry - built.newest_entry < MODEL_STALE_AFTER
         {
             return Ok(Arc::clone(model));
         }
         let model = Arc::new(Model::from_db(db)?);
-        *cache = Some((version, Arc::clone(&model)));
+        *cache = Some((now, Arc::clone(&model)));
         Ok(model)
     }
 
@@ -991,19 +1076,54 @@ mod tests {
     #[test]
     fn known_tags() {
         let tagger = Tagger::new(&Tags {
-            aliases: aliases(&[("javascript", &["js"])]),
+            aliases: aliases(&[("kubernetes", &["k8s"])]),
             ..Tags::default()
         })
         .unwrap();
         let known = tagger.known(&[
             "Machine Learning".into(),
             "rust".into(),
+            "Universe".into(),
+            "The Verge".into(),
+            "AI Safety".into(),
             "a very long tag".into(),
         ]);
-        assert_eq!(known["machin learn"], "Machine Learning");
-        assert_eq!(known["js"], "javascript");
-        assert_eq!(known["rust"], "rust");
-        assert_eq!(known["a veri long tag"], "a very long tag");
+        let tag = |title: &str, body: &str, term: &str| {
+            known
+                .tag(term, &keywords::analyze(title, body))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            tag("", "<p>machine-learning</p>", "machin learn").as_deref(),
+            Some("Machine Learning")
+        );
+        assert_eq!(
+            tag("K8s clusters", "", "k8s").as_deref(),
+            Some("kubernetes")
+        );
+        assert_eq!(tag("Rust", "", "rust").as_deref(), Some("rust"));
+        // A stem shared with another word isn't the tag.
+        assert_eq!(tag("Universes", "", "univers").as_deref(), Some("Universe"));
+        assert_eq!(tag("Universities", "", "univers"), None);
+        // Names a keyword can't spell whole, when the entry has them.
+        assert_eq!(
+            tag("The Verge reports", "", "verg").as_deref(),
+            Some("The Verge")
+        );
+        assert_eq!(tag("A grassy verge", "", "verg"), None);
+        assert_eq!(
+            tag("AI safety now", "", "safeti").as_deref(),
+            Some("AI Safety")
+        );
+        assert_eq!(tag("Car safety", "", "safeti"), None);
+        // A tag spelled as the keyword beats one it is part of.
+        let both = tagger.known(&["GTA VI".into(), "gta".into()]);
+        let a = keywords::analyze("GTA VI memes", "<p>GTA fans love GTA</p>");
+        assert_eq!(both.tag("gta", &a), Some("gta"));
+        assert_eq!(
+            known.long,
+            vec![("a veri long tag".into(), "a very long tag".into())]
+        );
     }
 
     /// A corpus where everything but `words` is common.

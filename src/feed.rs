@@ -79,9 +79,15 @@ impl<B> Response<B> {
         }
     }
 
-    /// The new URL if the feed moved permanently.
+    /// The new URL if the feed moved permanently. A URL that is only
+    /// written differently (`https://example.com` and the
+    /// `https://example.com/` it was requested as) hasn't moved.
     pub fn moved_to(&self, requested: &str) -> Option<&str> {
-        (self.permanent && self.url != requested).then_some(self.url.as_str())
+        let same = match (url::Url::parse(&self.url), url::Url::parse(requested)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => self.url == requested,
+        };
+        (self.permanent && !same).then_some(self.url.as_str())
     }
 
     /// Convert the body, e.g. parse it.
@@ -805,6 +811,17 @@ mod tests {
         let err = format!("{:#}", page("/elsewhere", &local_feed).unwrap_err());
         assert!(err.contains("another host"), "{err}");
 
+        let plain = Response::ok("https://example.com/", ());
+        assert_eq!(
+            plain.moved_to("https://example.com"),
+            None,
+            "only normalized"
+        );
+        assert_eq!(plain.moved_to("https://EXAMPLE.com:443/"), None);
+        assert_eq!(
+            plain.moved_to("https://example.com/rss"),
+            Some("https://example.com/")
+        );
         let moved = get("/moved", None).unwrap();
         assert_eq!(moved.url, format!("{base}/feed"));
         assert!(moved.permanent);

@@ -207,6 +207,12 @@ CREATE INDEX entry_terms_term ON entry_terms (term);
 DROP TABLE term_df;
 DELETE FROM counters WHERE name = 'keyword_docs';
 "#,
+    // 19: when an entry was deleted, so a tombstone can be dropped once its
+    // feed stops listing the entry (see `forget_deleted`). NULL: deleted
+    // before this was recorded.
+    r#"
+ALTER TABLE deleted_entries ADD COLUMN deleted_at TEXT;
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -485,6 +491,17 @@ fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     Ok(())
 }
+
+/// Tag `t` is in use: on a feed, or on an entry (accepted or applied
+/// automatically; tags only ever suggested or rejected aren't).
+const IN_USE: &str = "(EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
+     OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id \
+                AND state IN ('accepted', 'auto')))";
+
+/// Entry tags the user chose (accepted, or added), the ones learning from
+/// "your tags" goes by: not those an `accept` rule applied, or their
+/// implications.
+const BY_USER: &str = "WHERE state = 'accepted' AND source = 'user'";
 
 /// Ids of entries tagged `?1` directly (accepted or applied automatically).
 const ENTRIES_WITH_TAG: &str = "SELECT et.entry_id FROM entry_tags et \
@@ -971,7 +988,7 @@ impl Db {
     /// Every tag in use (by a feed, or on an entry), and muted ones, with
     /// counts over the entries it covers, sorted by name.
     pub fn tag_summaries(&self) -> Result<Vec<TagSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             // `read` comes along in `tagged`, so the feed side is answered
             // from the `entries_counts` index without touching rows.
             "WITH tagged (tag_id, entry_id, read) AS ( \
@@ -984,12 +1001,9 @@ impl Db {
                COALESCE(SUM(CASE WHEN tagged.read = 0 THEN 1 ELSE 0 END), 0) \
              FROM tags t \
                LEFT JOIN tagged ON tagged.tag_id = t.id \
-             WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
-                OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id \
-                           AND state IN ('accepted', 'auto')) \
-                OR t.muted = 1 \
-             GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
-        )?;
+             WHERE {IN_USE} OR t.muted = 1 \
+             GROUP BY t.id ORDER BY t.name COLLATE NOCASE"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(TagSummary {
                 name: r.get(0)?,
@@ -1282,11 +1296,11 @@ impl Db {
     /// `min` entries. Entries count for a tag through its feeds or when the
     /// user tagged them (not automatic tags: they are dear's own guesses).
     pub fn tag_pairs(&self, min: i64) -> Result<Vec<TagPair>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "WITH tagged (tag_id, entry_id) AS ( \
                SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
                UNION \
-               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted'), \
+               SELECT tag_id, entry_id FROM entry_tags {BY_USER}), \
              counts AS (SELECT tag_id, COUNT(*) AS n FROM tagged GROUP BY tag_id) \
              SELECT ta.name, tb.name, ca.n, cb.n, COUNT(*), COUNT(DISTINCT e.feed_id) \
              FROM tagged a \
@@ -1298,8 +1312,8 @@ impl Db {
                JOIN tags tb ON tb.id = b.tag_id \
              WHERE ca.n >= ?1 \
              GROUP BY a.tag_id, b.tag_id \
-             ORDER BY ta.name COLLATE NOCASE, tb.name COLLATE NOCASE",
-        )?;
+             ORDER BY ta.name COLLATE NOCASE, tb.name COLLATE NOCASE"
+        ))?;
         let rows = stmt.query_map([min], |r| {
             Ok(TagPair {
                 a: r.get(0)?,
@@ -1316,12 +1330,9 @@ impl Db {
     /// Names of tags in use: on a feed, or on an entry (accepted or
     /// automatic). Tags only ever suggested or rejected aren't.
     pub fn tags_in_use(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM tags t WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
-             OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id \
-                        AND state IN ('accepted', 'auto')) \
-             ORDER BY id",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT name FROM tags t WHERE {IN_USE} ORDER BY id"
+        ))?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1449,12 +1460,13 @@ impl Db {
     }
 
     /// Point a feed at the URL it permanently moved to. Returns false (and
-    /// changes nothing) if another feed already has that URL.
+    /// changes nothing) if another feed already has that URL. The
+    /// validators (ETag / Last-Modified) are kept: they were just stored
+    /// from the response of the new URL.
     pub fn move_feed(&self, id: i64, url: &str) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE feeds SET url = ?2, \
-               title = CASE WHEN title = url THEN ?2 ELSE title END, \
-               etag = NULL, last_modified = NULL \
+               title = CASE WHEN title = url THEN ?2 ELSE title END \
              WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM feeds WHERE url = ?2)",
             params![id, url],
         )?;
@@ -1558,6 +1570,13 @@ impl Db {
         self.counter(TAG_MODEL_VERSION)
     }
 
+    /// The id of the most recently stored entry (0 when there are none).
+    pub fn newest_entry_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM entries", [], |r| r.get(0))?)
+    }
+
     /// Examples for learned suggestions: `(tag, terms)` for entries with
     /// each tag, the most recent `per_tag` per tag. Entries count when the
     /// tag was accepted on them, or through their feed if the tag is on at
@@ -1567,19 +1586,19 @@ impl Db {
         &self,
         per_tag: usize,
     ) -> Result<Vec<(String, crate::keywords::Terms)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "WITH examples (tag_id, entry_id) AS ( \
                SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
                WHERE ft.tag_id IN \
                  (SELECT tag_id FROM feed_tags GROUP BY tag_id HAVING COUNT(*) >= 2) \
                UNION \
-               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted'), \
+               SELECT tag_id, entry_id FROM entry_tags {BY_USER}), \
              ranked AS ( \
                SELECT t.name AS tag, e.id AS entry_id, ROW_NUMBER() OVER ( \
                  PARTITION BY x.tag_id ORDER BY e.published DESC, e.id DESC) AS n \
                FROM examples x JOIN tags t ON t.id = x.tag_id JOIN entries e ON e.id = x.entry_id) \
-             SELECT tag, entry_id FROM ranked WHERE n <= ?1",
-        )?;
+             SELECT tag, entry_id FROM ranked WHERE n <= ?1"
+        ))?;
         let examples: Vec<(String, i64)> = stmt
             .query_map([i64::try_from(per_tag).unwrap_or(i64::MAX)], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1630,12 +1649,48 @@ impl Db {
         let tx = self.write_tx()?;
         tx.execute(
             &format!(
-                "INSERT OR IGNORE INTO deleted_entries (feed_id, guid) \
-                 SELECT feed_id, guid FROM entries WHERE {OLD_READ}"
+                "INSERT OR IGNORE INTO deleted_entries (feed_id, guid, deleted_at) \
+                 SELECT feed_id, guid, ?2 FROM entries WHERE {OLD_READ}"
             ),
-            [&cutoff],
+            [&cutoff, &ts(&Utc::now())],
         )?;
         let n = tx.execute(&format!("DELETE FROM entries WHERE {OLD_READ}"), [&cutoff])?;
+        // Tags only those entries had.
+        prune_tags(&tx)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Drop the tombstones of entries deleted from `feed_id` before `cutoff`
+    /// that its feed no longer lists (`listed` is every guid it lists now):
+    /// they are only there so a refresh doesn't add a deleted entry back.
+    /// Returns how many were dropped.
+    pub fn forget_deleted(
+        &self,
+        feed_id: i64,
+        listed: &HashSet<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<usize> {
+        // A feed that suddenly lists nothing is more likely broken than
+        // empty; keep everything.
+        if listed.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.write_tx()?;
+        let old: Vec<String> = tx
+            .prepare(
+                "SELECT guid FROM deleted_entries WHERE feed_id = ?1 \
+                 AND (deleted_at IS NULL OR deleted_at < ?2)",
+            )?
+            .query_map(params![feed_id, ts(&cutoff)], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut n = 0;
+        for guid in old.iter().filter(|g| !listed.contains(g.as_str())) {
+            n += tx.execute(
+                "DELETE FROM deleted_entries WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, guid],
+            )?;
+        }
         tx.commit()?;
         Ok(n)
     }
@@ -3287,6 +3342,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db.tag_model_version().unwrap(), v);
+        assert!(
+            db.entry_tags(db.entry_id(c.id, "c2").unwrap().unwrap())
+                .unwrap()
+                .iter()
+                .any(|t| t.tag == "x" && t.state == TagState::Accepted)
+        );
+        let examples = db.training_examples(10).unwrap();
+        assert!(
+            !examples.iter().any(|(t, _)| t == "x"),
+            "a rule's tags aren't yours to learn from"
+        );
     }
 
     #[test]
@@ -3361,9 +3427,16 @@ mod tests {
         let in_inbox = db.entries_for_feed(inbox.id).unwrap()[0].id;
         db.set_read(in_inbox, true).unwrap();
 
+        // A tag only the deleted entry has goes with it.
+        let read = db.entries_for_feed(f.id).unwrap();
+        let read = read.iter().find(|e| e.guid == "read").unwrap().id;
+        db.set_entry_tag(read, "Fleeting", TagState::Accepted, TagSource::User)
+            .unwrap();
+
         let cutoff = now - TimeDelta::days(30);
         assert_eq!(db.delete_old_read(cutoff).unwrap(), 1);
         assert!(db.entry(in_inbox).unwrap().is_some());
+        assert!(!db.tag_names().unwrap().iter().any(|t| t == "Fleeting"));
         assert_eq!(db.delete_old_read(cutoff).unwrap(), 0);
         let guids = |db: &Db| {
             let mut v: Vec<_> = db
@@ -3385,6 +3458,26 @@ mod tests {
         // The feed still lists the deleted entry: it must not come back.
         assert_eq!(db.insert_entries(f.id, &all).unwrap(), 0);
         assert_eq!(guids(&db), vec!["recent", "starred", "unread"]);
+
+        // Once the feed stops listing it (and a while has passed), its
+        // tombstone goes.
+        let listed: HashSet<&str> = ["recent", "starred", "unread"].into();
+        let soon = Utc::now() + TimeDelta::days(1);
+        assert_eq!(db.forget_deleted(f.id, &HashSet::new(), soon).unwrap(), 0);
+        let all_guids: HashSet<&str> = all.iter().map(|e| e.guid.as_str()).collect();
+        assert_eq!(
+            db.forget_deleted(f.id, &all_guids, soon).unwrap(),
+            0,
+            "still listed"
+        );
+        assert_eq!(
+            db.forget_deleted(f.id, &listed, Utc::now() - TimeDelta::days(1))
+                .unwrap(),
+            0,
+            "too recent"
+        );
+        let dropped = db.forget_deleted(f.id, &listed, soon).unwrap();
+        assert!(dropped > 0);
 
         // Deleting the feed forgets its deleted entries too.
         db.delete_feed(f.id).unwrap();
@@ -3520,7 +3613,11 @@ mod tests {
             a.title, "https://new/rss",
             "placeholder title follows the URL"
         );
-        assert_eq!(a.etag, None, "validators belong to the old URL");
+        assert_eq!(
+            a.etag.as_deref(),
+            Some("e"),
+            "validators came from the new URL"
+        );
         assert!(
             !db.move_feed(a.id, &b.url).unwrap(),
             "URL already subscribed"
