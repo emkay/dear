@@ -660,6 +660,35 @@ const INSERT_TERM: &str = "INSERT INTO entry_terms (entry_id, term, count) VALUE
 /// Bumped whenever the user changes tags, so learned profiles are rebuilt.
 const TAG_MODEL_VERSION: &str = "tag_model_version";
 
+/// Set `read` on entries (un-archiving those marked unread), counting
+/// newly read ones in the lifetime total. Returns how many changed.
+fn set_read_in(conn: &Connection, entry_ids: &[i64], read: bool) -> Result<usize> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE entries SET read = ?2, archived = archived AND ?2 \
+         WHERE id = ?1 AND read != ?2",
+    )?;
+    let mut n = 0;
+    for &id in entry_ids {
+        n += stmt.execute(params![id, read])?;
+    }
+    if read {
+        bump_counter(conn, LIFETIME_READ, n)?;
+    }
+    Ok(n)
+}
+
+fn bump_counter(conn: &Connection, name: &str, by: usize) -> Result<()> {
+    if by == 0 {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
+        params![name, i64::try_from(by)?],
+    )?;
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -1764,24 +1793,27 @@ impl Db {
     /// Mark an entry read or unread. Marking it unread also un-archives it,
     /// so it is back on the dashboard.
     pub fn set_read(&self, entry_id: i64, read: bool) -> Result<()> {
-        let n = self.conn.execute(
-            "UPDATE entries SET read = ?2, archived = archived AND ?2 \
-             WHERE id = ?1 AND read != ?2",
-            params![entry_id, read],
-        )?;
-        if read && n > 0 {
-            self.bump_counter(LIFETIME_READ, 1)?;
-        }
+        let tx = self.write_tx()?;
+        set_read_in(&tx, &[entry_id], read)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Mark entries read, returning how many were unread.
+    pub fn mark_read(&self, entry_ids: &[i64]) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let n = set_read_in(&tx, entry_ids, true)?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Archive (which also marks read) or un-archive entries.
     pub fn set_archived(&self, entry_ids: &[i64], archived: bool) -> Result<()> {
         let tx = self.write_tx()?;
+        if archived {
+            set_read_in(&tx, entry_ids, true)?;
+        }
         for &id in entry_ids {
-            if archived {
-                self.set_read(id, true)?;
-            }
             tx.execute(
                 "UPDATE entries SET archived = ?2 WHERE id = ?1",
                 params![id, archived],
@@ -1792,39 +1824,31 @@ impl Db {
     }
 
     pub fn mark_feed_read(&self, feed_id: i64) -> Result<usize> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let n = tx.execute(
             "UPDATE entries SET read = 1 WHERE feed_id = ?1 AND read = 0",
             [feed_id],
         )?;
-        self.bump_counter(LIFETIME_READ, n as i64)?;
+        bump_counter(&tx, LIFETIME_READ, n)?;
+        tx.commit()?;
         Ok(n)
     }
 
     pub fn mark_tag_read(&self, tag: &str) -> Result<usize> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let n = tx.execute(
             &format!(
                 "UPDATE entries SET read = 1 WHERE read = 0 \
                  AND (feed_id IN ({FEEDS_WITH_TAG}) OR id IN ({ENTRIES_WITH_TAG}))"
             ),
             [tag],
         )?;
-        self.bump_counter(LIFETIME_READ, n as i64)?;
+        bump_counter(&tx, LIFETIME_READ, n)?;
+        tx.commit()?;
         Ok(n)
     }
 
     // ---- counters / stats ------------------------------------------------
-
-    fn bump_counter(&self, name: &str, by: i64) -> Result<()> {
-        if by == 0 {
-            return Ok(());
-        }
-        self.conn.execute(
-            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
-             ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
-            params![name, by],
-        )?;
-        Ok(())
-    }
 
     fn counter(&self, name: &str) -> Result<i64> {
         Ok(self

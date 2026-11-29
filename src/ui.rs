@@ -11,7 +11,7 @@ use ratatui::widgets::{
 };
 use regex::Regex;
 
-use crate::app::{Action, App, FeedRow, Field, Mode, PanelRow, View};
+use crate::app::{Action, App, FeedRow, Field, Mode, PanelRow, Prompt, View};
 use crate::model::Entry;
 use crate::theme::Theme;
 
@@ -48,12 +48,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     draw_footer(frame, app, footer);
+    if matches!(app.mode, Mode::Help { .. }) {
+        draw_help(frame, app);
+    }
 
     match &app.mode {
-        Mode::Normal | Mode::Filter | Mode::Search(_) | Mode::RenameTag { .. } => {}
-        Mode::Help => draw_help(frame, app),
+        Mode::Normal | Mode::Help { .. } => {}
+        Mode::Prompt { kind, .. } => {
+            if let Prompt::AddEntryTag { entry_id, .. } = kind {
+                draw_tags_panel(frame, app, *entry_id, usize::MAX);
+            }
+        }
         Mode::EntryTags { entry_id, selected } => draw_tags_panel(frame, app, *entry_id, *selected),
-        Mode::AddEntryTag { entry_id, .. } => draw_tags_panel(frame, app, *entry_id, usize::MAX),
         Mode::Confirm { prompt, .. } => {
             let area = centered(frame.area(), 50, 5);
             frame.render_widget(Clear, area);
@@ -156,12 +162,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ])
     };
     let text = match (&app.mode, &app.status) {
-        (Mode::Filter, _) => prompt("/", &app.filter),
-        (Mode::Search(q), _) => prompt("search (words, \"phrase\", prefix*): ", q),
-        (Mode::AddEntryTag { name, .. }, _) => prompt("add tag: ", name),
-        (Mode::RenameTag { name, .. }, _) => {
-            prompt("rename tag (empty removes it everywhere): ", name)
-        }
+        (Mode::Prompt { kind, text }, _) => prompt(
+            match kind {
+                Prompt::Filter => "/",
+                Prompt::Search => "search (words, \"phrase\", prefix*): ",
+                Prompt::AddEntryTag { .. } => "add tag: ",
+                Prompt::RenameTag { .. } => "rename tag (empty removes it everywhere): ",
+            },
+            text,
+        ),
         (_, Some(s)) => Line::from(s.clone()).style(app.theme.key),
         (_, None) => Line::from(footer_hints(app)).style(app.theme.muted),
     };
@@ -217,7 +226,7 @@ fn footer_hints(app: &App) -> String {
             (&[Open], "open"),
             (&[Back], "back"),
             (&[ToggleRead], "toggle read"),
-            (&[MarkAllRead], "mark tag read"),
+            (&[MarkAllRead], "mark all"),
             (&[Help], "help"),
         ],
         View::Search { .. } => &[
@@ -341,14 +350,7 @@ fn draw_entries(frame: &mut Frame, app: &App, area: Rect, title: &str, show_feed
         .iter()
         .map(|e| entry_item(app, e, show_feed))
         .collect();
-    let mut state = ListState::default().with_selected(Some(app.selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(block)
-            .highlight_style(app.theme.highlight),
-        area,
-        &mut state,
-    );
+    render_list(frame, app, area, List::new(items).block(block));
 }
 
 fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
@@ -412,14 +414,7 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
-    let mut state = ListState::default().with_selected(Some(app.selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(block)
-            .highlight_style(app.theme.highlight),
-        area,
-        &mut state,
-    );
+    render_list(frame, app, area, List::new(items).block(block));
 }
 
 /// The Tags tab: each tag with its counts, how many feeds have it, and how
@@ -482,14 +477,7 @@ fn draw_tags(frame: &mut Frame, app: &App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
-    let mut state = ListState::default().with_selected(Some(app.selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(block)
-            .highlight_style(app.theme.highlight),
-        area,
-        &mut state,
-    );
+    render_list(frame, app, area, List::new(items).block(block));
 }
 
 fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -662,7 +650,7 @@ fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize)
     );
 }
 
-fn draw_help(frame: &mut Frame, app: &App) {
+fn draw_help(frame: &mut Frame, app: &mut App) {
     use Action::*;
     const HELP: &[(&[Action], &str)] = &[
         (&[Down], "down / scroll"),
@@ -689,7 +677,7 @@ fn draw_help(frame: &mut Frame, app: &App) {
         (&[CycleSort], "sort tags (Tags tab)"),
         (&[Refresh, RefreshAll], "refresh / refresh all"),
         (&[ToggleRead], "toggle read"),
-        (&[MarkAllRead], "mark feed / tag read"),
+        (&[MarkAllRead], "mark feed / tag / list read"),
         (&[ToggleStar], "star / unstar entry"),
         (&[EditTags], "entry tags and suggestions"),
         (&[ToggleArchive, ArchiveAll], "archive entry / all in list"),
@@ -739,12 +727,43 @@ fn draw_help(frame: &mut Frame, app: &App) {
         })
         .collect();
     let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 3;
-    let area = centered(frame.area(), width.max(40), HELP.len() as u16 + 2);
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let area = centered(frame.area(), width.max(40), height.saturating_add(2));
+    // Scrolls when the terminal is too short for the whole list.
+    let max = height.saturating_sub(area.height.saturating_sub(2));
+    let scroll = match &mut app.mode {
+        Mode::Help { scroll } => {
+            *scroll = (*scroll).min(max);
+            *scroll
+        }
+        _ => 0,
+    };
+    let title = if max > 0 {
+        format!(
+            " Keys ({}/{} scroll, any other key closes) ",
+            app.key_hint(Down),
+            app.key_hint(Up)
+        )
+    } else {
+        " Keys (any key to close) ".to_string()
+    };
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Keys (any key to close) ")),
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .block(Block::bordered().title(title)),
         area,
     );
+}
+
+/// Draw a list with the cursor highlighted, scrolled from where it was last
+/// frame (just enough to keep the cursor on screen).
+fn render_list(frame: &mut Frame, app: &App, area: Rect, list: List) {
+    let mut state = ListState::default()
+        .with_selected(Some(app.selected))
+        .with_offset(app.list_offset.get());
+    frame.render_stateful_widget(list.highlight_style(app.theme.highlight), area, &mut state);
+    app.list_offset.set(state.offset());
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -1051,5 +1070,55 @@ mod tests {
         assert_eq!(lines[2].spans[0].style, t.link);
         // Brackets that aren't links are left alone.
         assert_eq!(body_lines("a [b] c", &t, 1)[0].spans[0].style, t.text);
+    }
+
+    #[test]
+    fn lists_scroll_only_when_the_cursor_leaves_the_screen() {
+        let db = Db::open_in_memory().unwrap();
+        let mut app = App::new(db, Registry::default(), Config::default()).unwrap();
+        let feed = app.db.add_feed(TEST_URL, "").unwrap();
+        let items: String = (0..30)
+            .map(|i| format!("<item><guid>g{i}</guid><title>item {i}</title></item>"))
+            .collect();
+        let xml = format!("<rss version=\"2.0\"><channel><title>t</title>{items}</channel></rss>");
+        let parsed = parse(xml.as_bytes(), TEST_URL).unwrap();
+        app.apply_fetch(&feed, Ok(crate::feed::Response::ok(TEST_URL, parsed)))
+            .unwrap();
+        for _ in 0..15 {
+            app.perform(Action::Down).unwrap();
+            screen_sized(&mut app, 12);
+        }
+        let offset = app.list_offset.get();
+        assert!(offset > 0);
+        // Moving up within the screen doesn't scroll.
+        app.perform(Action::Up).unwrap();
+        screen_sized(&mut app, 12);
+        assert_eq!(app.list_offset.get(), offset);
+        // A different view starts at the top.
+        app.perform(Action::GoFeeds).unwrap();
+        assert_eq!(app.list_offset.get(), 0);
+    }
+
+    #[test]
+    fn help_scrolls_on_short_terminals() {
+        let mut app = App::new(
+            Db::open_in_memory().unwrap(),
+            Registry::default(),
+            Config::default(),
+        )
+        .unwrap();
+        app.perform(Action::Help).unwrap();
+        let s = screen_sized(&mut app, 12);
+        assert!(s.contains("j/k scroll"), "{s}");
+        assert!(s.contains("down / scroll"), "{s}");
+        app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::End,
+        ));
+        let s = screen_sized(&mut app, 12);
+        assert!(s.contains("this help"), "the last row shows: {s}");
+        let Mode::Help { scroll } = app.mode else {
+            panic!()
+        };
+        assert!(scroll < 40, "clamped to the list: {scroll}");
     }
 }

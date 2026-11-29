@@ -29,7 +29,8 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
 - **Workers never touch the database.** `Refresher` runs a fixed pool of
   threads that fetch and parse feeds, run plugins' `on_entries_fetched`, and
   read each entry for keywords (`keywords::analyze`: terms, spellings,
-  stemmed text), so the UI thread only stores and scores. Results come back over a channel and are stored on the main
+  stemmed text), so the UI thread only stores and scores. Results come
+  back over a channel and are stored on the main
   thread by `refresh::store`. Each loop pass stores every finished result
   (`App::store_fetch` / `store_page`), then reloads the view once
   (`App::refresh_view`). The `dear refresh` command uses the same pool.
@@ -39,8 +40,18 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
 - **Long jobs don't hold the write lock.** `dear retag` and the keyword
   recount work everything out first and take SQLite's write lock only to
   write, so a TUI running at the same time isn't locked out.
+- **Keys are handled per kind of list.** `View::list_kind` groups the views
+  (entry lists, feed list, Tags tab, reader), and the `Row` trait gives
+  each list's rows a `Key`, so the cursor, "next unread" and finding a row
+  after a reload are written once. `App::perform` handles movement in
+  `navigate`, and each other action in its own method that states which
+  views it applies to: actions on "the feed" (edit, delete, refresh, mark
+  read) only apply where there is one (the feed list, a feed's entries and
+  its reader), never to the feed of an entry in a mixed list. One-line
+  inputs (filter, search, add tag, rename tag) are all `Mode::Prompt`.
 - **`ui.rs` only reads `App`**, apart from recording the list height for
-  paging.
+  paging, the list's scroll offset (so it only scrolls when the cursor
+  would leave the screen) and clamping scroll positions.
 
 ## Modules
 

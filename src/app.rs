@@ -1,6 +1,7 @@
 //! Application state and key handling, independent of the terminal so it can
 //! be unit tested.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub use crate::keys::Action;
 use crate::keys::Keymap;
 use crate::model::{
     Entry, Feed, FeedSummary, Stats, Suggestion, TagInfo, TagSource, TagState, TagSummary,
-    parse_tags,
+    parse_tags, tag_key,
 };
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult, PageJob};
@@ -40,6 +41,30 @@ pub enum View {
     Reader { entry_id: i64 },
     /// Entries from all feeds matching a search.
     Search { query: String },
+}
+
+/// Which list a view shows (the reader steps through the list below it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Entries,
+    Feeds,
+    Tags,
+    Reader,
+}
+
+impl View {
+    fn list_kind(&self) -> ListKind {
+        match self {
+            View::Dashboard
+            | View::Starred
+            | View::Entries { .. }
+            | View::Tag { .. }
+            | View::Search { .. } => ListKind::Entries,
+            View::Feeds => ListKind::Feeds,
+            View::Tags => ListKind::Tags,
+            View::Reader { .. } => ListKind::Reader,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -85,6 +110,56 @@ enum Key {
     /// A feed in the feed list, under a tag group (a feed can be in several).
     Feed(i64, Option<String>),
     Tag(String),
+}
+
+impl Key {
+    /// The same row (tag names ignore case).
+    fn same(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Tag(a), Key::Tag(b)) => a.eq_ignore_ascii_case(b),
+            _ => self == other,
+        }
+    }
+}
+
+/// A row of one of the lists (`App::entries`, `rows` or `tags`).
+trait Row {
+    fn key(&self) -> Key;
+    /// Has unread entries (for "next unread").
+    fn unread(&self) -> bool;
+}
+
+impl Row for Entry {
+    fn key(&self) -> Key {
+        Key::Id(self.id)
+    }
+    fn unread(&self) -> bool {
+        !self.read
+    }
+}
+
+impl Row for FeedRow {
+    fn key(&self) -> Key {
+        match self {
+            FeedRow::Tag { name, .. } => Key::Tag(name.clone()),
+            FeedRow::Feed(s, tag) => Key::Feed(s.feed.id, tag.clone()),
+        }
+    }
+    fn unread(&self) -> bool {
+        match self {
+            FeedRow::Tag { unread, .. } => *unread > 0,
+            FeedRow::Feed(s, _) => s.unread > 0,
+        }
+    }
+}
+
+impl Row for TagInfo {
+    fn key(&self) -> Key {
+        Key::Tag(self.summary.name.clone())
+    }
+    fn unread(&self) -> bool {
+        self.summary.unread > 0
+    }
 }
 
 /// The feed list: untagged feeds first, then each tag (alphabetically) as a
@@ -205,6 +280,21 @@ pub enum Confirmable {
     Archive { entry_ids: Vec<i64> },
 }
 
+/// What a one-line prompt is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Prompt {
+    /// Editing `App::filter`; the list narrows as you type.
+    Filter,
+    /// A search across all entries.
+    Search,
+    /// A tag to add to an entry, from the tags panel (`selected` is the
+    /// panel's cursor to return to).
+    AddEntryTag { entry_id: i64, selected: usize },
+    /// Renaming tag `old`; an empty name removes the tag from its feeds and
+    /// rejects it on entries.
+    RenameTag { old: String },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
@@ -214,26 +304,19 @@ pub enum Mode {
         prompt: String,
         action: Confirmable,
     },
-    Help,
-    /// Editing `App::filter`; the list narrows as you type.
-    Filter,
-    /// Typing a query for a search across all entries.
-    Search(String),
+    /// The key list, scrolled down `scroll` rows (clamped by the UI).
+    Help {
+        scroll: u16,
+    },
+    /// Typing a line of `text` for `kind`.
+    Prompt {
+        kind: Prompt,
+        text: String,
+    },
     /// The tags panel for an entry: its tags, suggestions and feed tags.
     EntryTags {
         entry_id: i64,
         selected: usize,
-    },
-    /// Typing a tag to add to an entry (from the tags panel).
-    AddEntryTag {
-        entry_id: i64,
-        name: String,
-    },
-    /// Renaming tag `old`; an empty name removes the tag from its feeds and
-    /// rejects it on entries.
-    RenameTag {
-        old: String,
-        name: String,
     },
 }
 
@@ -328,6 +411,10 @@ pub struct App {
     pub open_request: Option<String>,
     /// Rows visible in the list area (updated by the UI) for paging.
     pub page_size: usize,
+    /// The list's first visible row, kept by the UI between frames so the
+    /// list only scrolls when the cursor would leave the screen. Reset
+    /// when the view changes.
+    pub list_offset: Cell<usize>,
 }
 
 impl App {
@@ -368,6 +455,7 @@ impl App {
             in_flight: HashSet::new(),
             open_request: None,
             page_size: 10,
+            list_offset: Cell::new(0),
         };
         app.load(None)?;
         Ok(app)
@@ -384,38 +472,42 @@ impl App {
             .unwrap_or_else(|| format!("<{} unbound>", action.name()))
     }
 
-    /// Key of the selected row.
-    fn selected_key(&self) -> Option<Key> {
-        match self.view() {
-            View::Feeds => self.rows.get(self.selected).map(|r| match r {
-                FeedRow::Tag { name, .. } => Key::Tag(name.clone()),
-                FeedRow::Feed(s, tag) => Key::Feed(s.feed.id, tag.clone()),
-            }),
-            View::Tags => self
-                .tags
-                .get(self.selected)
-                .map(|t| Key::Tag(t.summary.name.clone())),
-            View::Dashboard
-            | View::Starred
-            | View::Entries { .. }
-            | View::Tag { .. }
-            | View::Search { .. } => self.entries.get(self.selected).map(|e| Key::Id(e.id)),
-            View::Reader { .. } => None,
+    /// Row `i` of the current list (for the reader, the list it was opened
+    /// from).
+    fn row(&self, i: usize) -> Option<&dyn Row> {
+        match self.view().list_kind() {
+            ListKind::Entries | ListKind::Reader => self.entries.get(i).map(|r| r as &dyn Row),
+            ListKind::Feeds => self.rows.get(i).map(|r| r as &dyn Row),
+            ListKind::Tags => self.tags.get(i).map(|r| r as &dyn Row),
         }
     }
 
     fn list_len(&self) -> usize {
-        match self.view() {
-            View::Dashboard
-            | View::Starred
-            | View::Entries { .. }
-            | View::Tag { .. }
-            | View::Search { .. } => self.entries.len(),
-            View::Feeds => self.rows.len(),
-            View::Tags => self.tags.len(),
-            // The reader steps through the list it was opened from.
-            View::Reader { .. } => self.entries.len(),
+        match self.view().list_kind() {
+            ListKind::Entries | ListKind::Reader => self.entries.len(),
+            ListKind::Feeds => self.rows.len(),
+            ListKind::Tags => self.tags.len(),
         }
+    }
+
+    /// Key of the selected row.
+    fn selected_key(&self) -> Option<Key> {
+        if self.view().list_kind() == ListKind::Reader {
+            return None;
+        }
+        self.row(self.selected).map(Row::key)
+    }
+
+    /// Where the row `key` is in the current list. A feed is looked for
+    /// under the same tag first, then anywhere.
+    fn position(&self, key: &Key) -> Option<usize> {
+        let find = |same: &dyn Fn(&Key) -> bool| {
+            (0..self.list_len()).position(|i| self.row(i).is_some_and(|r| same(&r.key())))
+        };
+        find(&|k| k.same(key)).or_else(|| match key {
+            Key::Feed(id, _) => find(&|k| matches!(k, Key::Feed(other, _) if other == id)),
+            _ => None,
+        })
     }
 
     /// Reload the current view from the database, keeping the cursor on the
@@ -461,8 +553,8 @@ impl App {
         let q = self.filter.to_lowercase();
         let filtering = !q.is_empty();
         self.feeds = self.loaded.feeds.clone();
-        match self.view() {
-            View::Feeds => {
+        match self.view().list_kind() {
+            ListKind::Feeds => {
                 if filtering {
                     self.feeds.retain(|s| {
                         matches(&q, &[&s.feed.title, &s.feed.url])
@@ -476,7 +568,7 @@ impl App {
                     filtering.then_some(q.as_str()),
                 );
             }
-            View::Tags => {
+            ListKind::Tags => {
                 self.tags = self.loaded.tags.clone();
                 if filtering {
                     self.tags
@@ -484,8 +576,8 @@ impl App {
                 }
             }
             // The reader keeps the (already filtered) list it came from.
-            View::Reader { .. } => {}
-            _ => {
+            ListKind::Reader => {}
+            ListKind::Entries => {
                 self.entries = self.loaded.entries.clone();
                 if filtering {
                     self.entries.retain(|e| {
@@ -496,27 +588,7 @@ impl App {
                 }
             }
         }
-        let found = select.and_then(|key| match (self.view(), key) {
-            (View::Feeds, Key::Tag(name)) => self.rows.iter().position(
-                |r| matches!(r, FeedRow::Tag { name: n, .. } if n.eq_ignore_ascii_case(&name)),
-            ),
-            (View::Tags, Key::Tag(name)) => self
-                .tags
-                .iter()
-                .position(|t| t.summary.name.eq_ignore_ascii_case(&name)),
-            // The same feed under the same tag, else anywhere.
-            (View::Feeds, Key::Feed(id, tag)) => self
-                .rows
-                .iter()
-                .position(|r| matches!(r, FeedRow::Feed(s, t) if s.feed.id == id && *t == tag))
-                .or_else(|| {
-                    self.rows
-                        .iter()
-                        .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == id))
-                }),
-            (_, Key::Id(id)) => self.entries.iter().position(|e| e.id == id),
-            _ => None,
-        });
+        let found = select.and_then(|key| self.position(&key));
         if let Some(i) = found {
             self.selected = i;
         }
@@ -534,69 +606,46 @@ impl App {
 
     /// The entry under the cursor, or the one open in the reader.
     pub fn current_entry(&self) -> Option<&Entry> {
-        match self.view() {
-            View::Reader { .. } => self.reader.as_ref().map(|r| &r.entry),
-            View::Dashboard
-            | View::Starred
-            | View::Entries { .. }
-            | View::Tag { .. }
-            | View::Search { .. } => self.entries.get(self.selected),
-            View::Feeds | View::Tags => None,
+        match self.view().list_kind() {
+            ListKind::Reader => self.reader.as_ref().map(|r| &r.entry),
+            ListKind::Entries => self.entries.get(self.selected),
+            ListKind::Feeds | ListKind::Tags => None,
         }
     }
 
-    /// The feed the user is "on": the selected feed in the feed list, or the
-    /// feed of the current entry list / entry.
+    /// The feed the user is on: the selected feed in the feed list, or the
+    /// feed whose entries are listed (also while reading one of them).
+    /// Lists mixing feeds (inbox, starred, a tag, search) have none.
     fn current_feed(&self) -> Option<Feed> {
-        let id = match self.view() {
-            View::Feeds => {
-                return match self.rows.get(self.selected)? {
-                    FeedRow::Feed(s, _) => Some(s.feed.clone()),
-                    FeedRow::Tag { .. } => None,
-                };
-            }
-            View::Tags => return None,
+        let list = match self.view() {
+            View::Reader { .. } => self.stack.iter().rev().nth(1)?,
+            view => view,
+        };
+        let id = match list {
+            View::Feeds => match self.selected_key()? {
+                Key::Feed(id, _) => id,
+                _ => return None,
+            },
             View::Entries { feed_id } => *feed_id,
-            View::Dashboard
-            | View::Starred
-            | View::Tag { .. }
-            | View::Reader { .. }
-            | View::Search { .. } => self.current_entry()?.feed_id,
+            _ => return None,
         };
         self.db.feed(id).ok().flatten()
     }
 
-    /// The tag header under the cursor in the feed list, or the tag under
-    /// the cursor on the Tags tab.
-    fn selected_tag_row(&self) -> Option<&str> {
-        match self.view() {
-            View::Feeds => match self.rows.get(self.selected)? {
-                FeedRow::Tag { name, .. } => Some(name),
-                FeedRow::Feed(..) => None,
-            },
-            View::Tags => self
-                .tags
-                .get(self.selected)
-                .map(|t| t.summary.name.as_str()),
+    /// The tag row under the cursor: a tag header in the feed list, or a
+    /// row of the Tags tab.
+    fn selected_tag(&self) -> Option<String> {
+        match self.selected_key()? {
+            Key::Tag(name) => Some(name),
             _ => None,
         }
     }
 
-    /// The tag the user is "on": a tag row, or the open tag view.
+    /// The tag the user is on: a tag row, or the open tag view.
     fn current_tag(&self) -> Option<String> {
         match self.view() {
             View::Tag { name } => Some(name.clone()),
-            _ => self.selected_tag_row().map(str::to_string),
-        }
-    }
-
-    /// In the feed list: the selected tag row's name, or the tag group of
-    /// the selected feed.
-    fn tag_at_cursor(&self) -> Option<String> {
-        match (self.view(), self.rows.get(self.selected)?) {
-            (View::Feeds, FeedRow::Tag { name, .. }) => Some(name.clone()),
-            (View::Feeds, FeedRow::Feed(_, tag)) => tag.clone(),
-            _ => None,
+            _ => self.selected_tag(),
         }
     }
 
@@ -613,6 +662,7 @@ impl App {
         self.cursors.push(cursor);
         self.stack.push(view);
         self.scroll = 0;
+        self.list_offset.set(0);
         self.load(None)
     }
 
@@ -620,6 +670,7 @@ impl App {
     /// cursor saved for the view below.
     fn pop_view(&mut self) -> Option<Key> {
         let left = self.stack.pop();
+        self.list_offset.set(0);
         // Filters belong to a list; reading keeps the list's filter.
         if !matches!(left, Some(View::Reader { .. })) {
             self.filter.clear();
@@ -639,6 +690,7 @@ impl App {
     fn switch_root(&mut self, view: View) -> Result<()> {
         self.stack = vec![view];
         self.cursors.clear();
+        self.list_offset.set(0);
         self.selected = 0;
         self.filter.clear();
         self.reader = None;
@@ -665,91 +717,119 @@ impl App {
                     self.perform(action)?;
                 }
             }
-            Mode::Help => {}
+            Mode::Help { scroll } => self.help_key(key, scroll),
             Mode::EntryTags { entry_id, selected } => {
                 self.tags_panel_key(key, entry_id, selected)?
             }
-            Mode::AddEntryTag { entry_id, mut name } => match key.code {
-                KeyCode::Esc => {
-                    self.mode = Mode::EntryTags {
-                        entry_id,
-                        selected: 0,
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(name) = self.tagger.canonical(&name) {
-                        self.add_entry_tag(entry_id, &name)?;
-                        self.reload()?;
-                    }
-                    self.mode = Mode::EntryTags {
-                        entry_id,
-                        selected: 0,
-                    };
-                }
-                _ => {
-                    edit_line(&mut name, key);
-                    self.mode = Mode::AddEntryTag { entry_id, name };
-                }
-            },
             Mode::Confirm { action, .. } => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y')) {
                     self.confirmed(action)?;
                 }
             }
             Mode::Form(form) => self.form_key(key, form)?,
-            Mode::Filter => {
-                match key.code {
-                    KeyCode::Esc => self.filter.clear(),
-                    KeyCode::Enter => {}
-                    _ => {
-                        edit_line(&mut self.filter, key);
-                        self.mode = Mode::Filter;
-                    }
-                }
-                // Narrow what's loaded; no need to go back to the database.
-                let keep = self.selected_key();
-                self.present(keep)?;
-            }
-            Mode::RenameTag { old, mut name } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    self.db.rename_tag(&old, Some(&name))?;
-                    let name = name.trim().to_string();
-                    self.status = Some(if name.is_empty() {
-                        format!("removed tag {old} from its feeds and entries")
-                    } else {
-                        format!("renamed {old} to {name}")
-                    });
-                    self.load((!name.is_empty()).then_some(Key::Tag(name)))?;
-                }
+            Mode::Prompt { kind, mut text } => match key.code {
+                KeyCode::Esc => self.prompt_cancelled(kind)?,
+                KeyCode::Enter => self.prompt_done(kind, text)?,
                 _ => {
-                    edit_line(&mut name, key);
-                    self.mode = Mode::RenameTag { old, name };
-                }
-            },
-            Mode::Search(mut query) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    let query = query.trim().to_string();
-                    if !query.is_empty() {
-                        // A new search replaces the current results, and
-                        // still returns to where the first search started.
-                        let cursor = if matches!(self.view(), View::Search { .. }) {
-                            self.pop_view()
-                        } else {
-                            self.selected_key()
-                        };
-                        self.selected = 0;
-                        self.push_with_cursor(View::Search { query }, cursor)?;
+                    edit_line(&mut text, key);
+                    if kind == Prompt::Filter {
+                        // Narrow what's loaded; no need to go back to the
+                        // database.
+                        self.filter.clone_from(&text);
+                        let keep = self.selected_key();
+                        self.present(keep)?;
                     }
-                }
-                _ => {
-                    edit_line(&mut query, key);
-                    self.mode = Mode::Search(query);
+                    self.mode = Mode::Prompt { kind, text };
                 }
             },
         }
         Ok(())
+    }
+
+    fn start_prompt(&mut self, kind: Prompt, text: String) {
+        self.mode = Mode::Prompt { kind, text };
+    }
+
+    fn prompt_cancelled(&mut self, kind: Prompt) -> Result<()> {
+        match kind {
+            Prompt::Filter => {
+                self.filter.clear();
+                let keep = self.selected_key();
+                self.present(keep)?;
+            }
+            Prompt::AddEntryTag { entry_id, selected } => {
+                self.mode = Mode::EntryTags { entry_id, selected };
+            }
+            Prompt::Search | Prompt::RenameTag { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn prompt_done(&mut self, kind: Prompt, text: String) -> Result<()> {
+        match kind {
+            // Already applied while typing.
+            Prompt::Filter => {}
+            Prompt::Search => {
+                let query = text.trim().to_string();
+                if !query.is_empty() {
+                    // A new search replaces the current results, and still
+                    // returns to where the first search started.
+                    let cursor = if matches!(self.view(), View::Search { .. }) {
+                        self.pop_view()
+                    } else {
+                        self.selected_key()
+                    };
+                    self.selected = 0;
+                    self.push_with_cursor(View::Search { query }, cursor)?;
+                }
+            }
+            Prompt::AddEntryTag {
+                entry_id,
+                mut selected,
+            } => {
+                if let Some(name) = self.tagger.canonical(&text) {
+                    self.add_entry_tag(entry_id, &name)?;
+                    self.reload()?;
+                    // On the tag just added.
+                    let rows = self.panel_rows(entry_id)?;
+                    if let Some(i) = rows
+                        .iter()
+                        .position(|r| r.tag().eq_ignore_ascii_case(&name))
+                    {
+                        selected = i;
+                    }
+                }
+                self.mode = Mode::EntryTags { entry_id, selected };
+            }
+            Prompt::RenameTag { old } => {
+                // An alias renames to the tag it stands for.
+                let name = self.tagger.canonical(&text).unwrap_or_default();
+                self.db.rename_tag(&old, Some(&name))?;
+                self.status = Some(if name.is_empty() {
+                    format!("removed tag {old} from its feeds and entries")
+                } else {
+                    format!("renamed {old} to {name}")
+                });
+                self.load((!name.is_empty()).then_some(Key::Tag(name)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keys in the help popup: the movement keys scroll it, anything else
+    /// closes it.
+    fn help_key(&mut self, key: KeyEvent, scroll: u16) {
+        let page = u16::try_from(self.page_size.max(1)).unwrap_or(u16::MAX);
+        let scroll = match self.keymap.action(key) {
+            Some(Action::Down) => scroll.saturating_add(1),
+            Some(Action::Up) => scroll.saturating_sub(1),
+            Some(Action::PageDown) => scroll.saturating_add(page),
+            Some(Action::PageUp) => scroll.saturating_sub(page),
+            Some(Action::Top) => 0,
+            Some(Action::Bottom) => u16::MAX,
+            _ => return,
+        };
+        self.mode = Mode::Help { scroll };
     }
 
     /// Tag an entry with `name` (the user's own), and with what it implies
@@ -797,24 +877,30 @@ impl App {
         Ok(rows)
     }
 
-    /// Keys in the tags panel (fixed, like the other popups): move with
-    /// j/k or arrows, y/Enter accept (or keep an automatic tag), n/d reject
-    /// or remove, A accept and keep all, a add, Esc / q / t close.
+    /// Keys in the tags panel: move with j/k, arrows or the configured
+    /// up/down keys, y/Enter accept (or keep an automatic tag), n/d reject
+    /// or remove, A accept and keep all, a add, Esc / q / t (or the
+    /// configured back, quit and tags keys) close.
     fn tags_panel_key(&mut self, key: KeyEvent, entry_id: i64, selected: usize) -> Result<()> {
         let rows = self.panel_rows(entry_id)?;
-        let mut selected = selected.min(rows.len().saturating_sub(1));
+        let last = rows.len().saturating_sub(1);
+        let mut selected = selected.min(last);
         let row = rows.get(selected);
         let set = |app: &mut Self, tag: &str, state| -> Result<()> {
             app.db
                 .set_entry_tag(entry_id, tag, state, TagSource::User)?;
             app.reload()
         };
+        let action = self.keymap.action(key);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 't') => return Ok(()),
-            KeyCode::Char('j') | KeyCode::Down => {
-                selected = (selected + 1).min(rows.len().saturating_sub(1));
+            _ if matches!(action, Some(Action::Back | Action::Quit | Action::EditTags)) => {
+                return Ok(());
             }
+            KeyCode::Char('j') | KeyCode::Down => selected = (selected + 1).min(last),
             KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
+            _ if action == Some(Action::Down) => selected = (selected + 1).min(last),
+            _ if action == Some(Action::Up) => selected = selected.saturating_sub(1),
             KeyCode::Char('y') | KeyCode::Enter => {
                 if let Some(PanelRow::Suggested(tag, _) | PanelRow::Auto(tag, _)) = row {
                     set(self, &tag.clone(), TagState::Accepted)?;
@@ -825,6 +911,9 @@ impl App {
                     PanelRow::Suggested(tag, _) | PanelRow::Auto(tag, _) | PanelRow::Tag(tag, _),
                 ) => {
                     set(self, &tag.clone(), TagState::Rejected)?;
+                    // The row is gone: stay on the one that took its place.
+                    let left = self.panel_rows(entry_id)?.len();
+                    selected = selected.min(left.saturating_sub(1));
                 }
                 Some(PanelRow::Feed(_)) => {
                     let edit = self.key_hint(Action::Edit);
@@ -848,10 +937,7 @@ impl App {
                 self.reload()?;
             }
             KeyCode::Char('a') => {
-                self.mode = Mode::AddEntryTag {
-                    entry_id,
-                    name: String::new(),
-                };
+                self.start_prompt(Prompt::AddEntryTag { entry_id, selected }, String::new());
                 return Ok(());
             }
             _ => {}
@@ -863,10 +949,20 @@ impl App {
     fn confirmed(&mut self, action: Confirmable) -> Result<()> {
         match action {
             Confirmable::DeleteFeed { feed_id, title } => {
+                // Drop any views referencing the deleted feed, back to the
+                // root list on the row the user came from, so the cursor
+                // stays where the feed was (on its neighbour).
+                if self.stack.len() > 1 {
+                    let cursor = self.cursors.first().cloned().flatten();
+                    self.stack.truncate(1);
+                    self.cursors.clear();
+                    self.filter.clear();
+                    self.reader = None;
+                    self.list_offset.set(0);
+                    self.load(cursor)?;
+                }
                 self.db.delete_feed(feed_id)?;
-                // Drop any views referencing the deleted feed.
-                let root = self.stack[0].clone();
-                self.switch_root(root)?;
+                self.load(None)?;
                 self.status = Some(format!("deleted {title}"));
             }
             Confirmable::Archive { entry_ids } => {
@@ -903,15 +999,22 @@ impl App {
     }
 
     fn submit_form(&mut self, form: &FeedForm) -> Result<()> {
+        // Aliases become the tag they stand for (once, if both are typed).
+        let mut seen = HashSet::new();
+        let tags: Vec<String> = parse_tags(&form.tags)
+            .iter()
+            .filter_map(|t| self.tagger.canonical(t))
+            .filter(|t| seen.insert(tag_key(t)))
+            .collect();
         match form.editing {
             Some(id) => {
                 self.db.update_feed(id, &form.url, &form.title)?;
-                self.db.set_feed_tags(id, &parse_tags(&form.tags))?;
+                self.db.set_feed_tags(id, &tags)?;
                 self.status = Some("feed updated".into());
             }
             None => {
                 let feed = self.db.add_feed(&form.url, &form.title)?;
-                self.db.set_feed_tags(feed.id, &parse_tags(&form.tags))?;
+                self.db.set_feed_tags(feed.id, &tags)?;
                 self.status = Some(format!("added {}", feed.title));
                 self.refresh_now([feed]);
             }
@@ -920,9 +1023,10 @@ impl App {
     }
 
     pub fn perform(&mut self, action: Action) -> Result<()> {
-        let len = self.list_len();
-        let page = self.page_size.max(1);
-        let in_reader = matches!(self.view(), View::Reader { .. });
+        if self.navigate(action)? {
+            return Ok(());
+        }
+        let in_reader = self.view().list_kind() == ListKind::Reader;
         match action {
             Action::Quit => {
                 if self.stack.len() > 1 {
@@ -936,34 +1040,6 @@ impl App {
                 self.reload()?;
             }
             Action::Back => self.pop()?,
-            Action::Up if in_reader => self.scroll = self.scroll.saturating_sub(1),
-            Action::Down if in_reader => self.scroll = self.scroll.saturating_add(1),
-            Action::PageUp if in_reader => {
-                self.scroll = self.scroll.saturating_sub(page as u16);
-            }
-            Action::PageDown if in_reader => {
-                self.scroll = self.scroll.saturating_add(page as u16);
-            }
-            Action::Top if in_reader => self.scroll = 0,
-            Action::Bottom if in_reader => self.scroll = u16::MAX,
-            Action::NextEntry if in_reader => self.step_reader(true)?,
-            Action::NextUnread if in_reader => {
-                let next = self.next_unread();
-                self.read_at(next, "no more unread")?;
-            }
-            Action::NextUnread => match self.next_unread() {
-                Some(i) => self.selected = i,
-                None => self.status = Some("no more unread".into()),
-            },
-            Action::PrevEntry if in_reader => self.step_reader(false)?,
-            Action::Up | Action::PrevEntry => self.selected = self.selected.saturating_sub(1),
-            Action::Down | Action::NextEntry => {
-                self.selected = (self.selected + 1).min(len.saturating_sub(1));
-            }
-            Action::Top => self.selected = 0,
-            Action::Bottom => self.selected = len.saturating_sub(1),
-            Action::PageUp => self.selected = self.selected.saturating_sub(page),
-            Action::PageDown => self.selected = (self.selected + page).min(len.saturating_sub(1)),
             Action::Open => self.open()?,
             Action::NextTab => match self.stack[0] {
                 View::Dashboard => self.switch_root(View::Feeds)?,
@@ -975,27 +1051,13 @@ impl App {
             Action::GoFeeds => self.switch_root(View::Feeds)?,
             Action::GoStarred => self.switch_root(View::Starred)?,
             Action::GoTags => self.switch_root(View::Tags)?,
-            Action::ToggleMute | Action::CycleSort if self.view() != &View::Tags => {}
-            Action::ToggleMute => {
-                if let Some(t) = self.tags.get(self.selected) {
-                    let (name, muted) = (t.summary.name.clone(), !t.muted);
-                    let n = self.db.set_tag_muted(&name, muted)?;
-                    self.status = Some(match (muted, n) {
-                        (false, _) => format!("unmuted {name}"),
-                        (true, 0) => format!("muted {name}: it will only be suggested"),
-                        (true, n) => format!(
-                            "muted {name}: it will only be suggested \
-                             ({n} automatic tags are suggestions again)"
-                        ),
-                    });
-                    self.reload()?;
-                }
-            }
-            Action::CycleSort => {
+            Action::ToggleMute => self.toggle_mute()?,
+            Action::CycleSort if self.view() == &View::Tags => {
                 self.tag_sort = self.tag_sort.next();
                 self.status = Some(format!("tags sorted by {}", self.tag_sort.label()));
                 self.reload()?;
             }
+            Action::CycleSort => {}
             Action::Add => {
                 self.mode = Mode::Form(FeedForm {
                     editing: None,
@@ -1006,48 +1068,9 @@ impl App {
                     focus: Field::Url,
                 })
             }
-            Action::Edit => {
-                if let Some(name) = self.selected_tag_row() {
-                    self.mode = Mode::RenameTag {
-                        old: name.to_string(),
-                        name: name.to_string(),
-                    };
-                } else if let Some(feed) = self.current_feed() {
-                    self.mode = Mode::Form(FeedForm {
-                        editing: Some(feed.id),
-                        url: feed.url,
-                        title: feed.title,
-                        tags: feed.tags.join(", "),
-                        focus: Field::Url,
-                    });
-                }
-            }
-            Action::Delete => {
-                if self.selected_tag_row().is_some() {
-                    let edit = self.key_hint(Action::Edit);
-                    self.status = Some(format!("to remove a tag, press {edit} and clear its name"));
-                } else if let Some(feed) = self.current_feed() {
-                    self.mode = Mode::Confirm {
-                        prompt: format!("Delete \"{}\" and all its entries?", feed.title),
-                        action: Confirmable::DeleteFeed {
-                            feed_id: feed.id,
-                            title: feed.title,
-                        },
-                    };
-                }
-            }
-            Action::Refresh => {
-                if let Some(name) = self.current_tag() {
-                    let tagged = self.live_feeds()?.into_iter();
-                    self.refresh_now(tagged.filter(|f| has_tag(f, &name)));
-                } else if let Some(feed) = self.current_feed() {
-                    // A single feed is retried even if it's gone.
-                    self.refresh_now([feed]);
-                } else {
-                    let all = self.live_feeds()?;
-                    self.refresh_now(all);
-                }
-            }
+            Action::Edit => self.edit(),
+            Action::Delete => self.delete(),
+            Action::Refresh => self.refresh()?,
             Action::RefreshAll => {
                 let all = self.live_feeds()?;
                 self.refresh_now(all);
@@ -1061,87 +1084,17 @@ impl App {
                     }
                 }
             }
-            Action::ToggleArchive => {
-                if let Some(&Entry { id, archived, .. }) = self.current_entry() {
-                    self.db.set_archived(&[id], !archived)?;
-                    self.status = Some(if archived { "un-archived" } else { "archived" }.into());
-                    if in_reader && !archived {
-                        // Done with this one: back to the list, on the entry
-                        // after it. (The dashboard drops it, which already
-                        // leaves the cursor there; other lists keep it.)
-                        self.pop()?;
-                        if self.selected_key() == Some(Key::Id(id)) {
-                            self.perform(Action::Down)?;
-                        }
-                    } else {
-                        self.reload()?;
-                    }
-                }
-            }
-            // Archives exactly what the list shows, so a filter narrows it.
-            Action::ArchiveAll if in_reader || self.current_entry().is_none() => {}
-            Action::ArchiveAll => {
-                let entry_ids: Vec<i64> = self
-                    .entries
-                    .iter()
-                    .filter(|e| !e.archived)
-                    .map(|e| e.id)
-                    .collect();
-                if entry_ids.is_empty() {
-                    self.status = Some("nothing to archive".into());
-                } else {
-                    let unread = self.entries.iter().filter(|e| !e.read).count();
-                    self.mode = Mode::Confirm {
-                        prompt: format!(
-                            "Archive {} entries ({unread} unread) shown in this list?",
-                            entry_ids.len()
-                        ),
-                        action: Confirmable::Archive { entry_ids },
-                    };
-                }
-            }
+            Action::ToggleArchive => self.toggle_archive()?,
+            Action::ArchiveAll => self.archive_all(),
             Action::ToggleStar => {
                 if let Some(&Entry { id, starred, .. }) = self.current_entry() {
                     self.db.set_starred(id, !starred)?;
                     self.reload()?;
                 }
             }
-            Action::ToggleFold | Action::ToggleFoldAll if self.view() != &View::Feeds => {}
-            Action::ToggleFold => match self.tag_at_cursor() {
-                Some(name) => {
-                    let collapsed = self.db.collapsed_tags()?.contains(&name);
-                    self.db.set_collapsed(&name, !collapsed)?;
-                    // Collapsing from a feed row moves the cursor to its tag.
-                    self.load(Some(Key::Tag(name)))?;
-                }
-                None => self.status = Some("not under a tag".into()),
-            },
-            Action::ToggleFoldAll => {
-                // All tags, not just those matching an active filter.
-                let tags: HashSet<String> =
-                    self.db.feeds()?.into_iter().flat_map(|f| f.tags).collect();
-                // Collapse everything unless it already is; then expand all.
-                let collapse = tags != self.db.collapsed_tags()?;
-                for name in &tags {
-                    self.db.set_collapsed(name, collapse)?;
-                }
-                let keep = match (collapse, self.tag_at_cursor()) {
-                    (true, Some(name)) => Some(Key::Tag(name)),
-                    _ => self.selected_key(),
-                };
-                self.load(keep)?;
-            }
-            Action::MarkAllRead => {
-                if let Some(name) = self.current_tag() {
-                    let n = self.db.mark_tag_read(&name)?;
-                    self.status = Some(format!("marked {n} entries read in {name}"));
-                    self.reload()?;
-                } else if let Some(feed) = self.current_feed() {
-                    let n = self.db.mark_feed_read(feed.id)?;
-                    self.status = Some(format!("marked {n} entries read in {}", feed.title));
-                    self.reload()?;
-                }
-            }
+            Action::ToggleFold => self.toggle_fold()?,
+            Action::ToggleFoldAll => self.toggle_fold_all()?,
+            Action::MarkAllRead => self.mark_all_read()?,
             Action::OpenLink => match self.current_entry().and_then(|e| e.link.clone()) {
                 // Links come from untrusted feeds: only hand web URLs to the
                 // system opener, never file:// or anything it could treat as
@@ -1153,9 +1106,9 @@ impl App {
             // Filtering or searching from the reader would lose its place
             // in the list it is stepping through.
             Action::Filter | Action::Search if in_reader => {}
-            Action::Filter => self.mode = Mode::Filter,
-            Action::Search => self.mode = Mode::Search(String::new()),
-            Action::Help => self.mode = Mode::Help,
+            Action::Filter => self.start_prompt(Prompt::Filter, self.filter.clone()),
+            Action::Search => self.start_prompt(Prompt::Search, String::new()),
+            Action::Help => self.mode = Mode::Help { scroll: 0 },
             Action::EditTags => match self.current_entry() {
                 Some(e) => {
                     self.mode = Mode::EntryTags {
@@ -1165,8 +1118,271 @@ impl App {
                 }
                 None => self.status = Some("select an entry to see its tags".into()),
             },
+            // Handled by `navigate`.
+            Action::Up
+            | Action::Down
+            | Action::PageUp
+            | Action::PageDown
+            | Action::Top
+            | Action::Bottom
+            | Action::NextEntry
+            | Action::PrevEntry
+            | Action::NextUnread => {}
         }
         Ok(())
+    }
+
+    /// Moving: scrolling and stepping through entries in the reader, the
+    /// cursor in lists. Returns whether `action` was a move.
+    fn navigate(&mut self, action: Action) -> Result<bool> {
+        let len = self.list_len();
+        let last = len.saturating_sub(1);
+        let page = self.page_size.max(1);
+        if self.view().list_kind() == ListKind::Reader {
+            let page = u16::try_from(page).unwrap_or(u16::MAX);
+            match action {
+                Action::Up => self.scroll = self.scroll.saturating_sub(1),
+                Action::Down => self.scroll = self.scroll.saturating_add(1),
+                Action::PageUp => self.scroll = self.scroll.saturating_sub(page),
+                Action::PageDown => self.scroll = self.scroll.saturating_add(page),
+                Action::Top => self.scroll = 0,
+                Action::Bottom => self.scroll = u16::MAX,
+                Action::NextEntry => self.step_reader(true)?,
+                Action::PrevEntry => self.step_reader(false)?,
+                Action::NextUnread => {
+                    let next = self.next_unread();
+                    self.read_at(next, "no more unread")?;
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
+        match action {
+            Action::Up | Action::PrevEntry => self.selected = self.selected.saturating_sub(1),
+            Action::Down | Action::NextEntry => self.selected = (self.selected + 1).min(last),
+            Action::Top => self.selected = 0,
+            Action::Bottom => self.selected = last,
+            Action::PageUp => self.selected = self.selected.saturating_sub(page),
+            Action::PageDown => self.selected = (self.selected + page).min(last),
+            Action::NextUnread => match self.next_unread() {
+                Some(i) => self.selected = i,
+                None => self.status = Some("no more unread".into()),
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Tags tab: mute or unmute the selected tag.
+    fn toggle_mute(&mut self) -> Result<()> {
+        if self.view() != &View::Tags {
+            return Ok(());
+        }
+        let Some(t) = self.tags.get(self.selected) else {
+            return Ok(());
+        };
+        let (name, muted) = (t.summary.name.clone(), !t.muted);
+        let n = self.db.set_tag_muted(&name, muted)?;
+        self.status = Some(match (muted, n) {
+            (false, _) => format!("unmuted {name}"),
+            (true, 0) => format!("muted {name}: it will only be suggested"),
+            (true, n) => format!(
+                "muted {name}: it will only be suggested \
+                 ({n} automatic tags are suggestions again)"
+            ),
+        });
+        self.reload()
+    }
+
+    /// Rename the tag under the cursor, or edit the current feed.
+    fn edit(&mut self) {
+        if let Some(name) = self.selected_tag() {
+            self.start_prompt(Prompt::RenameTag { old: name.clone() }, name);
+        } else if let Some(feed) = self.current_feed() {
+            self.mode = Mode::Form(FeedForm {
+                editing: Some(feed.id),
+                url: feed.url,
+                title: feed.title,
+                tags: feed.tags.join(", "),
+                focus: Field::Url,
+            });
+        } else if self.view().list_kind() == ListKind::Entries {
+            let feeds = self.key_hint(Action::GoFeeds);
+            self.status = Some(format!("feeds are edited in the feed list ({feeds})"));
+        }
+    }
+
+    /// Ask to delete the current feed.
+    fn delete(&mut self) {
+        if self.selected_tag().is_some() {
+            let edit = self.key_hint(Action::Edit);
+            self.status = Some(format!("to remove a tag, press {edit} and clear its name"));
+        } else if let Some(feed) = self.current_feed() {
+            self.mode = Mode::Confirm {
+                prompt: format!("Delete \"{}\" and all its entries?", feed.title),
+                action: Confirmable::DeleteFeed {
+                    feed_id: feed.id,
+                    title: feed.title,
+                },
+            };
+        } else if self.view().list_kind() == ListKind::Entries {
+            let feeds = self.key_hint(Action::GoFeeds);
+            self.status = Some(format!("feeds are deleted from the feed list ({feeds})"));
+        }
+    }
+
+    /// Refresh the feeds of the current tag, the current feed, or else all.
+    fn refresh(&mut self) -> Result<()> {
+        if let Some(name) = self.current_tag() {
+            let tagged: Vec<Feed> = self
+                .live_feeds()?
+                .into_iter()
+                .filter(|f| has_tag(f, &name))
+                .collect();
+            if tagged.is_empty() {
+                self.status = Some(format!("no feed has the tag {name}"));
+            }
+            self.refresh_now(tagged);
+        } else if let Some(feed) = self.current_feed() {
+            // A single feed is retried even if it's gone.
+            self.refresh_now([feed]);
+        } else {
+            let all = self.live_feeds()?;
+            self.refresh_now(all);
+        }
+        Ok(())
+    }
+
+    fn toggle_archive(&mut self) -> Result<()> {
+        let Some(&Entry { id, archived, .. }) = self.current_entry() else {
+            return Ok(());
+        };
+        self.db.set_archived(&[id], !archived)?;
+        self.status = Some(if archived { "un-archived" } else { "archived" }.into());
+        if self.view().list_kind() == ListKind::Reader && !archived {
+            // Done with this one: back to the list, on the entry after it.
+            // (The dashboard drops it, which already leaves the cursor
+            // there; other lists keep it.)
+            self.pop()?;
+            if self.selected_key() == Some(Key::Id(id)) {
+                self.perform(Action::Down)?;
+            }
+            Ok(())
+        } else {
+            self.reload()
+        }
+    }
+
+    /// Ask to archive exactly what the list shows, so a filter narrows it.
+    fn archive_all(&mut self) {
+        if self.view().list_kind() != ListKind::Entries || self.entries.is_empty() {
+            return;
+        }
+        let entry_ids: Vec<i64> = self
+            .entries
+            .iter()
+            .filter(|e| !e.archived)
+            .map(|e| e.id)
+            .collect();
+        if entry_ids.is_empty() {
+            self.status = Some("nothing to archive".into());
+        } else {
+            let unread = self.entries.iter().filter(|e| !e.read).count();
+            self.mode = Mode::Confirm {
+                prompt: format!(
+                    "Archive {} entries ({unread} unread) shown in this list?",
+                    entry_ids.len()
+                ),
+                action: Confirmable::Archive { entry_ids },
+            };
+        }
+    }
+
+    /// Feed list: collapse or expand the tag under the cursor (a feed's
+    /// own group when on a feed).
+    fn toggle_fold(&mut self) -> Result<()> {
+        if self.view() != &View::Feeds {
+            return Ok(());
+        }
+        let name = match self.selected_key() {
+            Some(Key::Tag(name)) => name,
+            Some(Key::Feed(_, Some(name))) => name,
+            _ => {
+                self.status = Some("not under a tag".into());
+                return Ok(());
+            }
+        };
+        let collapsed = self.db.collapsed_tags()?.contains(&name);
+        self.db.set_collapsed(&name, !collapsed)?;
+        // Collapsing from a feed row moves the cursor to its tag.
+        self.load(Some(Key::Tag(name)))
+    }
+
+    /// Feed list: collapse every tag, or expand them all if they already
+    /// are.
+    fn toggle_fold_all(&mut self) -> Result<()> {
+        if self.view() != &View::Feeds {
+            return Ok(());
+        }
+        // All feed tags, not just those matching an active filter. Other
+        // tags may be collapsed too (from when they were on a feed).
+        let tags: HashSet<String> = self.db.feeds()?.into_iter().flat_map(|f| f.tags).collect();
+        let collapse = !tags.is_subset(&self.db.collapsed_tags()?);
+        for name in &tags {
+            self.db.set_collapsed(name, collapse)?;
+        }
+        let keep = match (collapse, self.selected_key()) {
+            (true, Some(Key::Feed(_, Some(name)))) => Some(Key::Tag(name)),
+            (_, key) => key,
+        };
+        self.load(keep)
+    }
+
+    /// Mark read: the feed or tag under the cursor in the feed list and
+    /// Tags tab, else the entries the list shows (the list being read
+    /// from, in the reader).
+    fn mark_all_read(&mut self) -> Result<()> {
+        let (n, what) = match self.view().list_kind() {
+            ListKind::Feeds | ListKind::Tags => {
+                if let Some(name) = self.selected_tag() {
+                    (self.db.mark_tag_read(&name)?, name)
+                } else if let Some(feed) = self.current_feed() {
+                    (self.db.mark_feed_read(feed.id)?, feed.title)
+                } else {
+                    return Ok(());
+                }
+            }
+            ListKind::Entries | ListKind::Reader => {
+                let ids: Vec<i64> = self
+                    .entries
+                    .iter()
+                    .filter(|e| !e.read)
+                    .map(|e| e.id)
+                    .collect();
+                let n = self.db.mark_read(&ids)?;
+                for e in self.entries.iter_mut().chain(&mut self.loaded.entries) {
+                    if ids.contains(&e.id) {
+                        e.read = true;
+                    }
+                }
+                (n, "this list".to_string())
+            }
+        };
+        self.status = Some(format!("marked {n} entries read in {what}"));
+        self.refresh_counts()
+    }
+
+    /// Reload the view, or in the reader just the counts (it isn't
+    /// reloaded out from under the user).
+    fn refresh_counts(&mut self) -> Result<()> {
+        if self.view().list_kind() == ListKind::Reader {
+            self.stats = self.db.stats()?;
+            self.loaded.feeds = self.db.feed_summaries()?;
+            self.feeds = self.loaded.feeds.clone();
+            Ok(())
+        } else {
+            self.reload()
+        }
     }
 
     fn open(&mut self) -> Result<()> {
@@ -1251,20 +1467,7 @@ impl App {
     /// The next row after the cursor with something unread: an unread entry,
     /// or in the feed list a feed or tag with unread entries.
     fn next_unread(&self) -> Option<usize> {
-        let after = self.selected + 1;
-        match self.view() {
-            View::Feeds => self.rows.iter().skip(after).position(|r| match r {
-                FeedRow::Tag { unread, .. } => *unread > 0,
-                FeedRow::Feed(s, _) => s.unread > 0,
-            }),
-            View::Tags => self
-                .tags
-                .iter()
-                .skip(after)
-                .position(|t| t.summary.unread > 0),
-            _ => self.entries.iter().skip(after).position(|e| !e.read),
-        }
-        .map(|i| i + after)
+        (self.selected + 1..self.list_len()).find(|&i| self.row(i).is_some_and(|r| r.unread()))
     }
 
     /// Queue feeds whose last fetch is older than the configured refresh
@@ -1360,14 +1563,7 @@ impl App {
         if !std::mem::take(&mut self.stale) {
             return Ok(());
         }
-        if matches!(self.view(), View::Reader { .. }) {
-            self.stats = self.db.stats()?;
-            self.loaded.feeds = self.db.feed_summaries()?;
-            self.feeds = self.loaded.feeds.clone();
-            Ok(())
-        } else {
-            self.reload()
-        }
+        self.refresh_counts()
     }
 
     /// Drain the refresh queue, returning the feeds to fetch now. Feeds that
@@ -1770,7 +1966,13 @@ mod tests {
         let (mut app, _) = app_with_feed();
         app.handle_key(key('/'));
         type_str(&mut app, "FIRST");
-        assert_eq!(app.mode, Mode::Filter);
+        assert!(matches!(
+            &app.mode,
+            Mode::Prompt {
+                kind: Prompt::Filter,
+                ..
+            }
+        ));
         assert_eq!(app.entries.len(), 1, "narrows while typing");
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
@@ -2746,5 +2948,209 @@ mod tests {
         let (mut app, _) = app_with_feed();
         app.handle_key(key('o'));
         assert!(app.open_request.is_some());
+    }
+
+    #[test]
+    fn mixed_lists_act_on_what_they_show() {
+        let (mut app, feed) = app_with_feed();
+        let other = app
+            .db
+            .add_feed("https://other.example/rss", "Other")
+            .unwrap();
+        let xml = "<rss version=\"2.0\"><channel><title>o</title>\
+                   <item><guid>o1</guid><title>other one</title></item></channel></rss>";
+        app.apply_fetch(&other, fetched(&other, xml)).unwrap();
+        assert_eq!(app.entries.len(), 3);
+        // Narrow the inbox to one of the first feed's entries.
+        let title = app
+            .entries
+            .iter()
+            .find(|e| e.feed_id == feed.id)
+            .unwrap()
+            .title
+            .clone();
+        app.handle_key(key('/'));
+        type_str(&mut app, &title);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.entries.len(), 1);
+        app.handle_key(key('M'));
+        assert_eq!(
+            app.stats.unread, 2,
+            "only the entry shown, not its whole feed"
+        );
+        assert!(app.entries[0].read);
+
+        // Refresh means all feeds here, not the selected entry's.
+        app.handle_key(key('r'));
+        assert_eq!(app.refresh_queue.len(), 2);
+        app.refresh_queue.clear();
+        // Deleting and editing feeds happen in the feed list.
+        app.handle_key(key('d'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.status.as_deref().unwrap().contains("feed list"));
+        app.handle_key(key('e'));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // A feed's own entries (and the reader on one) still mean that feed.
+        app.handle_key(key('2'));
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == feed.id))
+            .unwrap();
+        app.selected = i;
+        app.handle_key(key('l'));
+        app.handle_key(key('l'));
+        app.handle_key(key('r'));
+        assert_eq!(app.refresh_queue.len(), 1);
+        assert_eq!(app.refresh_queue[0].id, feed.id);
+    }
+
+    #[test]
+    fn refreshing_a_tag_without_feeds_says_so() {
+        let (mut app, _, id) = app_with_suggestions();
+        app.db
+            .set_entry_tag(id, "loose", TagState::Accepted, TagSource::User)
+            .unwrap();
+        app.handle_key(key('4'));
+        app.selected = app
+            .tags
+            .iter()
+            .position(|t| t.summary.name == "loose")
+            .unwrap();
+        app.handle_key(key('r'));
+        assert!(app.refresh_queue.is_empty());
+        assert_eq!(app.status.as_deref(), Some("no feed has the tag loose"));
+    }
+
+    #[test]
+    fn fold_all_expands_even_with_other_tags_collapsed() {
+        let (mut app, _, [a, _]) = app_with_tags();
+        // A collapsed tag that no feed has any more, kept by an entry.
+        app.db
+            .set_feed_tags(a.id, &["Tech".into(), "Old".into()])
+            .unwrap();
+        app.db.set_collapsed("Old", true).unwrap();
+        let entry = app.db.entries_for_feed(a.id).unwrap()[0].id;
+        app.db
+            .set_entry_tag(entry, "Old", TagState::Accepted, TagSource::User)
+            .unwrap();
+        app.db.set_feed_tags(a.id, &["Tech".into()]).unwrap();
+        assert!(app.db.collapsed_tags().unwrap().contains("Old"));
+        app.reload().unwrap();
+        app.handle_key(key('Z'));
+        assert!(app.rows.iter().all(|r| !matches!(
+            r,
+            FeedRow::Tag {
+                collapsed: false,
+                ..
+            }
+        )));
+        app.handle_key(key('Z'));
+        assert!(
+            app.rows.iter().all(|r| !matches!(
+                r,
+                FeedRow::Tag {
+                    collapsed: true,
+                    ..
+                }
+            )),
+            "the second press expands"
+        );
+    }
+
+    #[test]
+    fn deleting_a_feed_keeps_the_cursor_in_place() {
+        let (mut app, _, [a, b]) = app_with_tags();
+        let at = |app: &App, id| {
+            app.rows
+                .iter()
+                .position(|r| matches!(r, FeedRow::Feed(s, _) if s.feed.id == id))
+        };
+        let i = at(&app, a.id).unwrap();
+        app.selected = i;
+        // From the feed's entries, too.
+        app.handle_key(key('l'));
+        app.handle_key(key('d'));
+        app.handle_key(key('y'));
+        assert_eq!(app.view(), &View::Feeds);
+        assert_eq!(at(&app, a.id), None);
+        assert_eq!(app.selected, i);
+        assert_eq!(at(&app, b.id), Some(i), "on the feed that took its place");
+    }
+
+    #[test]
+    fn tags_panel_keeps_its_cursor() {
+        let (mut app, _, _) = app_with_suggestions();
+        app.handle_key(key('t'));
+        // Down to the last row ("rust"), reject it: the cursor stays on the
+        // last row left.
+        app.handle_key(key('j'));
+        app.handle_key(key('n'));
+        assert_eq!(
+            app.mode,
+            Mode::EntryTags {
+                entry_id: app.entries[0].id,
+                selected: 0
+            }
+        );
+        // Adding returns to the new tag; cancelling to where it was.
+        app.handle_key(key('a'));
+        type_str(&mut app, "zebra");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Mode::EntryTags { entry_id, selected } = app.mode.clone() else {
+            panic!("{:?}", app.mode);
+        };
+        assert_eq!(app.panel_rows(entry_id).unwrap()[selected].tag(), "zebra");
+        app.handle_key(key('a'));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::EntryTags { entry_id, selected });
+        // The configured back key closes it.
+        app.handle_key(key('h'));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn feed_form_and_rename_use_aliases() {
+        let db = Db::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config
+            .tags
+            .aliases
+            .insert("rust".into(), vec!["rustlang".into()]);
+        let mut app = App::new(db, Registry::default(), config).unwrap();
+        app.handle_key(key('2'));
+        app.handle_key(key('a'));
+        type_str(&mut app, "https://example.com/rss");
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        type_str(&mut app, "rustlang, Rust, tech");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let feed = &app.db.feeds().unwrap()[0];
+        assert_eq!(feed.tags, vec!["rust", "tech"]);
+
+        app.selected = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, FeedRow::Tag { name, .. } if name == "tech"))
+            .unwrap();
+        app.handle_key(key('e'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_str(&mut app, "RustLang");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.db.feeds().unwrap()[0].tags, vec!["rust"]);
+    }
+
+    #[test]
+    fn help_scrolls_and_closes() {
+        let mut app = app();
+        app.handle_key(key('?'));
+        app.handle_key(key('j'));
+        app.handle_key(key('j'));
+        assert_eq!(app.mode, Mode::Help { scroll: 2 });
+        app.handle_key(key('k'));
+        assert_eq!(app.mode, Mode::Help { scroll: 1 });
+        app.handle_key(key('x'));
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

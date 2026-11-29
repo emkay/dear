@@ -296,6 +296,9 @@ impl Keymap {
                 .map(|k| Key::parse(k).map_err(|e| anyhow!("keys.{name}: {e}")))
                 .collect::<Result<Vec<_>>>()?;
             for &key in &parsed {
+                if key == Key::new(KeyCode::Char('c'), KeyModifiers::CONTROL) {
+                    bail!("keys.{name}: Ctrl-c always quits and can't be bound");
+                }
                 if let Some(other) = claimed.insert(key, action)
                     && other != action
                 {
@@ -424,5 +427,6 @@ mod tests {
         assert!(err(&[("down", &["Ctl-x"])]).contains("keys.down"));
         let both = err(&[("down", &["x"]), ("up", &["x"])]);
         assert!(both.contains("bound to both"), "{both}");
+        assert!(err(&[("quit", &["Ctrl-C"])]).contains("always quits"));
     }
 }
