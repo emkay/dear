@@ -86,6 +86,8 @@ pub enum TagSource {
     Page,
     /// A plugin.
     Plugin,
+    /// Implied by another of the entry's tags (`[tags.implies]`).
+    Implied,
     /// Added by the user.
     User,
 }
@@ -99,6 +101,7 @@ impl TagSource {
             TagSource::Learned => "learned",
             TagSource::Page => "page",
             TagSource::Plugin => "plugin",
+            TagSource::Implied => "implied",
             TagSource::User => "user",
         }
     }
@@ -111,6 +114,7 @@ impl TagSource {
             "learned" => TagSource::Learned,
             "page" => TagSource::Page,
             "plugin" => TagSource::Plugin,
+            "implied" => TagSource::Implied,
             _ => TagSource::User,
         }
     }

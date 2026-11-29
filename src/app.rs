@@ -229,7 +229,8 @@ pub enum Mode {
         entry_id: i64,
         name: String,
     },
-    /// Renaming tag `old`; an empty name removes the tag from its feeds.
+    /// Renaming tag `old`; an empty name removes the tag from its feeds and
+    /// rejects it on entries.
     RenameTag {
         old: String,
         name: String,
@@ -669,7 +670,7 @@ impl App {
                     self.db.rename_tag(&old, Some(&name))?;
                     let name = name.trim().to_string();
                     self.status = Some(if name.is_empty() {
-                        format!("removed tag {old}")
+                        format!("removed tag {old} from its feeds and entries")
                     } else {
                         format!("renamed {old} to {name}")
                     });
@@ -706,7 +707,7 @@ impl App {
     }
 
     /// Tag an entry with `name` (the user's own), and with what it implies
-    /// (applied automatically, as if a rule had).
+    /// (applied automatically).
     fn add_entry_tag(&mut self, entry_id: i64, name: &str) -> Result<()> {
         self.db
             .set_entry_tag(entry_id, name, TagState::Accepted, TagSource::User)?;
@@ -716,7 +717,7 @@ impl App {
             .into_iter()
             .map(|tag| Suggestion {
                 tag,
-                source: TagSource::Rule,
+                source: TagSource::Implied,
                 accept: false,
             })
             .collect();
@@ -2456,7 +2457,7 @@ mod tests {
         assert_eq!(
             app.panel_rows(other).unwrap(),
             vec![
-                PanelRow::Auto("rust".into(), TagSource::Rule),
+                PanelRow::Auto("rust".into(), TagSource::Implied),
                 PanelRow::Tag("tokio".into(), TagSource::User),
             ]
         );

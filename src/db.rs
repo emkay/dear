@@ -177,6 +177,20 @@ DROP INDEX tags_key;
 ALTER TABLE tags ADD COLUMN key TEXT;
 CREATE INDEX tags_by_key ON tags (key);
 "#,
+    // 17: entries' own <category> values, kept apart from their tags so
+    // `dear retag` can recompute category tags (even after they were
+    // turned off and on again). Entries stored before this have only their
+    // category tags to go on.
+    r#"
+CREATE TABLE entry_categories (
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    PRIMARY KEY (entry_id, name)
+) WITHOUT ROWID;
+INSERT OR IGNORE INTO entry_categories (entry_id, name)
+    SELECT et.entry_id, t.name FROM entry_tags et JOIN tags t ON t.id = et.tag_id
+    WHERE et.source = 'category';
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -236,11 +250,21 @@ fn tag_by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<(i64, Str
     .optional()
 }
 
-/// The stored tag `name` is the same tag as (see `model::tag_key`), or
-/// `name` itself when there is none yet. A lowercase acronym plural
+/// The stored tag `name` is the same tag as: one with that name (ignoring
+/// ASCII case, like the `name` column), else one with its key (see
+/// `model::tag_key`), else `name` itself when there is none yet. A
+/// lowercase acronym plural
 /// ("apis") is the acronym's tag when there is one ("API"): its key keeps
 /// the s, since by spelling alone it could be a word like "analysis".
 fn resolve_tag(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    let same_name: Option<String> = conn
+        .query_row("SELECT name FROM tags WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(found) = same_name {
+        return Ok(found);
+    }
     let key = tag_key(name);
     if let Some((_, found)) = tag_by_key(conn, &key)? {
         return Ok(found);
@@ -275,8 +299,10 @@ fn ensure_tag(conn: &Connection, name: &str) -> rusqlite::Result<(i64, String)> 
         "INSERT OR IGNORE INTO tags (name, key) VALUES (?1, ?2)",
         params![name, key],
     )?;
-    let id = conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
-    Ok((id, name))
+    // The stored spelling, should the name column have matched another case.
+    conn.query_row("SELECT id, name FROM tags WHERE name = ?1", [&name], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
 }
 
 /// Share of feed `feed_id`'s entries whose title or text contains `text`
@@ -303,6 +329,85 @@ fn feed_share(conn: &Connection, feed_id: i64, text: &str) -> rusqlite::Result<f
         |r| r.get(0),
     )?;
     Ok(n as f64 / total as f64)
+}
+
+/// `Db::rename_tag` inside a transaction: `None` if there is no tag `old`,
+/// else how many feeds had it.
+fn rename_in(tx: &Connection, old: &str, new: Option<&str>) -> Result<Option<usize>> {
+    let id = |name: &str| -> Result<Option<i64>> {
+        Ok(tx
+            .query_row("SELECT id FROM tags WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    };
+    let Some(old_id) = id(old)? else {
+        return Ok(None);
+    };
+    let n: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM feed_tags WHERE tag_id = ?1",
+        [old_id],
+        |r| r.get(0),
+    )?;
+    match new.and_then(tag_name) {
+        // Removing: off its feeds, and rejected on its entries, so refreshes
+        // don't bring it back. The tag stays (if anything still refers to
+        // it) with its rejections and mute; `prune_tags` drops it otherwise.
+        None => {
+            tx.execute("DELETE FROM feed_tags WHERE tag_id = ?1", [old_id])?;
+            tx.execute(
+                "UPDATE entry_tags SET state = 'rejected' WHERE tag_id = ?1",
+                [old_id],
+            )?;
+            prune_tags(tx)?;
+        }
+        // Renaming onto a name that is the same tag as another (by
+        // `tag_key`) merges into that one.
+        Some(new) => match id(&resolve_tag(tx, &new)?)? {
+            Some(target) if target != old_id => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
+                     SELECT feed_id, ?2 FROM feed_tags WHERE tag_id = ?1",
+                    params![old_id, target],
+                )?;
+                // Where an entry has both, the stronger decision stands: the
+                // user's (accepted or rejected) over dear's (auto) over a
+                // suggestion; on a tie, the target's.
+                tx.execute(
+                    &format!(
+                        "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
+                         SELECT entry_id, ?2, state, source FROM entry_tags WHERE tag_id = ?1 \
+                         ON CONFLICT (entry_id, tag_id) DO UPDATE \
+                           SET state = excluded.state, source = excluded.source \
+                           WHERE {} > {}",
+                        state_rank("excluded.state"),
+                        state_rank("state")
+                    ),
+                    params![old_id, target],
+                )?;
+                tx.execute(
+                    "UPDATE tags SET muted = 1 WHERE id = ?2 \
+                     AND (SELECT muted FROM tags WHERE id = ?1) = 1",
+                    params![old_id, target],
+                )?;
+                tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
+            }
+            // Same tag (perhaps a change of case), or a new name.
+            _ => {
+                tx.execute(
+                    "UPDATE tags SET name = ?2, key = ?3 WHERE id = ?1",
+                    params![old_id, new, tag_key(&new)],
+                )?;
+            }
+        },
+    }
+    Ok(Some(usize::try_from(n).unwrap_or_default()))
+}
+
+/// How strong an entry tag `state` (an SQL expression) is, for merging.
+fn state_rank(state: &str) -> String {
+    format!(
+        "(CASE {state} WHEN 'accepted' THEN 2 WHEN 'rejected' THEN 2 \
+         WHEN 'auto' THEN 1 ELSE 0 END)"
+    )
 }
 
 /// Feeds need this many entries before words can be their boilerplate.
@@ -477,13 +582,25 @@ fn add_suggestions(
     feed_id: i64,
     suggestions: &[Suggestion],
 ) -> Result<usize> {
+    Ok(add_suggestions_ids(conn, entry_id, feed_id, suggestions)?.0)
+}
+
+/// `add_suggestions`, also returning the ids of the suggested tags.
+fn add_suggestions_ids(
+    conn: &Connection,
+    entry_id: i64,
+    feed_id: i64,
+    suggestions: &[Suggestion],
+) -> Result<(usize, Vec<i64>)> {
     let mut added = 0;
+    let mut ids = Vec::new();
     // Plugins and feeds could send any number; a handful is plenty.
     for s in suggestions.iter().take(MAX_SUGGESTIONS) {
         let Some(name) = tag_name(&s.tag) else {
             continue;
         };
         let (tag_id, _) = ensure_tag(conn, &name)?;
+        ids.push(tag_id);
         let state = if s.accept {
             TagState::Accepted
         } else if may_auto(conn, tag_id, entry_id, feed_id, s.source)? {
@@ -502,7 +619,7 @@ fn add_suggestions(
             params![entry_id, tag_id, state.as_str(), s.source.as_str(), feed_id],
         )?;
     }
-    Ok(added)
+    Ok((added, ids))
 }
 
 fn ts(dt: &DateTime<Utc>) -> String {
@@ -820,52 +937,10 @@ impl Db {
     /// how many feeds had the tag.
     pub fn rename_tag(&self, old: &str, new: Option<&str>) -> Result<usize> {
         let tx = self.write_tx()?;
-        let id = |name: &str| -> Result<Option<i64>> {
-            Ok(tx
-                .query_row("SELECT id FROM tags WHERE name = ?1", [name], |r| r.get(0))
-                .optional()?)
-        };
-        let Some(old_id) = id(old)? else {
-            return Ok(0);
-        };
-        let n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM feed_tags WHERE tag_id = ?1",
-            [old_id],
-            |r| r.get(0),
-        )?;
-        match new.and_then(tag_name) {
-            None => {
-                tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
-            }
-            // Renaming onto a name that is the same tag as another (by
-            // `tag_key`) merges into that one.
-            Some(new) => match id(&resolve_tag(&tx, &new)?)? {
-                Some(target) if target != old_id => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
-                         SELECT feed_id, ?2 FROM feed_tags WHERE tag_id = ?1",
-                        params![old_id, target],
-                    )?;
-                    // Where an entry has both, the target's decision stands.
-                    tx.execute(
-                        "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, state, source) \
-                         SELECT entry_id, ?2, state, source FROM entry_tags WHERE tag_id = ?1",
-                        params![old_id, target],
-                    )?;
-                    tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
-                }
-                // Same tag (perhaps a change of case), or a new name.
-                _ => {
-                    tx.execute(
-                        "UPDATE tags SET name = ?2, key = ?3 WHERE id = ?1",
-                        params![old_id, new, tag_key(&new)],
-                    )?;
-                }
-            },
-        }
+        let n = rename_in(&tx, old, new)?.unwrap_or(0);
         bump_tag_model(&tx)?;
         tx.commit()?;
-        Ok(usize::try_from(n).unwrap_or_default())
+        Ok(n)
     }
 
     /// Every tag in use (by a feed, or on an entry), and muted ones, with
@@ -928,16 +1003,14 @@ impl Db {
             for row in rows {
                 let (id, name, muted, feeds, latest) = row?;
                 let auto = auto_stats(&self.conn, id, None)?;
-                extra.insert(name.to_lowercase(), (feeds, muted, auto, latest));
+                extra.insert(name, (feeds, muted, auto, latest));
             }
         }
         Ok(self
             .tag_summaries()?
             .into_iter()
             .map(|summary| {
-                let (feeds, muted, auto, latest) = extra
-                    .remove(&summary.name.to_lowercase())
-                    .unwrap_or_default();
+                let (feeds, muted, auto, latest) = extra.remove(&summary.name).unwrap_or_default();
                 TagInfo {
                     summary,
                     feeds,
@@ -1070,10 +1143,14 @@ impl Db {
     }
 
     /// Re-run `suggest` over every stored entry. It gets each entry (with
-    /// its stored categories) and a test for its feed's boilerplate (see
-    /// `is_boilerplate`). Category, rule, keyword and learned tags the user
-    /// hasn't decided on (suggested or auto) are replaced by what it
-    /// returns; accepted and rejected tags are kept.
+    /// its stored categories and the tags the user gave it) and a test for
+    /// its feed's boilerplate (see `is_boilerplate`). What it returns is
+    /// added (or upgrades what's there, as on a refresh); then the category,
+    /// rule, keyword, learned and implied tags the user hasn't decided on
+    /// (suggested or auto) that it no longer returns are removed. Accepted
+    /// and rejected tags are kept. Nothing is removed before everything is
+    /// added, so whether a tag is applied (`may_auto`) is judged on the
+    /// full history, the same for every entry.
     /// Returns how many tags were suggested or applied.
     pub fn retag(
         &self,
@@ -1084,17 +1161,21 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "SELECT e.id, e.feed_id, e.title, e.content, e.link, e.author, f.url, f.title, \
+                   (SELECT group_concat(name, char(31)) FROM entry_categories \
+                    WHERE entry_id = e.id), \
                    (SELECT group_concat(t.name, char(31)) FROM entry_tags et \
                     JOIN tags t ON t.id = et.tag_id \
-                    WHERE et.entry_id = e.id AND et.source = 'category') \
+                    WHERE et.entry_id = e.id AND et.state = 'accepted') \
                  FROM entries e JOIN feeds f ON f.id = e.feed_id",
             )?;
             let mut rows = stmt.query([])?;
+            let list = |v: Option<String>| -> Vec<String> {
+                v.map(|c| c.split('\u{1f}').map(str::to_string).collect())
+                    .unwrap_or_default()
+            };
             while let Some(r) = rows.next()? {
-                let categories: Vec<String> = r
-                    .get::<_, Option<String>>(8)?
-                    .map(|c| c.split('\u{1f}').map(str::to_string).collect())
-                    .unwrap_or_default();
+                let categories = list(r.get(8)?);
+                let tags = list(r.get(9)?);
                 let (entry_id, feed_id): (i64, i64) = (r.get(0)?, r.get(1)?);
                 let (title, content): (String, String) = (r.get(2)?, r.get(3)?);
                 let (link, author): (Option<String>, Option<String>) = (r.get(4)?, r.get(5)?);
@@ -1107,6 +1188,7 @@ impl Db {
                     feed_url: &feed_url,
                     feed_title: &feed_title,
                     categories: &categories,
+                    tags: &tags,
                 };
                 let boilerplate = |text: &str| {
                     feed_share(&tx, feed_id, text).is_ok_and(|s| s > BOILERPLATE_SHARE)
@@ -1114,14 +1196,32 @@ impl Db {
                 work.push((entry_id, feed_id, suggest(&subject, &boilerplate)));
             }
         }
-        tx.execute(
-            "DELETE FROM entry_tags WHERE state IN ('suggested', 'auto') \
-             AND source IN ('category', 'rule', 'keyword', 'learned')",
-            [],
-        )?;
         let mut added = 0;
+        let mut keep: Vec<(i64, Vec<i64>)> = Vec::with_capacity(work.len());
         for (entry_id, feed_id, suggestions) in work {
-            added += add_suggestions(&tx, entry_id, feed_id, &suggestions)?;
+            let (n, ids) = add_suggestions_ids(&tx, entry_id, feed_id, &suggestions)?;
+            added += n;
+            keep.push((entry_id, ids));
+        }
+        {
+            let mut undecided = tx.prepare(
+                "SELECT tag_id FROM entry_tags WHERE entry_id = ?1 \
+                 AND state IN ('suggested', 'auto') \
+                 AND source IN ('category', 'rule', 'keyword', 'learned', 'implied')",
+            )?;
+            let mut delete =
+                tx.prepare("DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2")?;
+            for (entry_id, ids) in keep {
+                let stale: Vec<i64> = undecided
+                    .query_map([entry_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?
+                    .into_iter()
+                    .filter(|id| !ids.contains(id))
+                    .collect();
+                for tag_id in stale {
+                    delete.execute(params![entry_id, tag_id])?;
+                }
+            }
         }
         prune_tags(&tx)?;
         tx.commit()?;
@@ -1222,22 +1322,20 @@ impl Db {
                 merges.push((name.clone(), target.to_string()));
             }
         }
+        if merges.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.write_tx()?;
         let mut n = 0;
         for (old, new) in merges {
-            if self.tag_exists(&old)? {
-                self.rename_tag(&old, Some(&new))?;
+            // Gone already when it was merged under another name.
+            if rename_in(&tx, &old, Some(&new))?.is_some() {
                 n += 1;
             }
         }
+        bump_tag_model(&tx)?;
+        tx.commit()?;
         Ok(n)
-    }
-
-    fn tag_exists(&self, name: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM tags WHERE name = ?1)",
-            [name],
-            |r| r.get(0),
-        )?)
     }
 
     /// Names of collapsed tags.
@@ -1344,6 +1442,9 @@ impl Db {
                  ON CONFLICT (feed_id, guid) DO NOTHING",
             )?;
             let mut index = tx.prepare(SEARCH_INSERT)?;
+            let mut category = tx.prepare(
+                "INSERT OR IGNORE INTO entry_categories (entry_id, name) VALUES (?1, ?2)",
+            )?;
             let now = ts(&Utc::now());
             for (i, e) in entries.iter().enumerate() {
                 let n = stmt.execute(params![
@@ -1359,6 +1460,9 @@ impl Db {
                 if n > 0 {
                     let id = tx.last_insert_rowid();
                     index.execute(params![id, e.title, plain_text(&e.content)])?;
+                    for name in e.categories.iter().take(MAX_SUGGESTIONS) {
+                        category.execute(params![id, name])?;
+                    }
                     inserted.push(i);
                 }
             }
@@ -2151,6 +2255,167 @@ mod tests {
             "blank removes"
         );
         assert!(tags_of(&db, a.id).is_empty() && tags_of(&db, b.id).is_empty());
+        assert!(
+            db.tag_names().unwrap().is_empty(),
+            "nothing else refers to it"
+        );
+    }
+
+    #[test]
+    fn removing_a_tag_rejects_it_and_keeps_its_mute() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 3);
+        db.set_feed_tags(f.id, &["misc".into()]).unwrap();
+        let (g, more) = feed_with_entries(&mut db, "v", 1);
+        let cat = |tag: &str| vec![suggestion(tag, TagSource::Category, false)];
+        db.suggest_tags(g.id, &[("0", cat("misc"))]).unwrap();
+        db.set_entry_tag(ids[0], "other", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_tag_muted("misc", true).unwrap();
+        assert_eq!(db.rename_tag("misc", None).unwrap(), 1);
+        assert!(tags_of(&db, f.id).is_empty());
+        assert_eq!(states(&db, more[0]), vec![("misc".into(), "rejected")]);
+        // A refresh suggesting it again doesn't bring it back.
+        db.suggest_tags(g.id, &[("0", cat("misc"))]).unwrap();
+        assert_eq!(states(&db, more[0]), vec![("misc".into(), "rejected")]);
+        let info = db.tag_list().unwrap();
+        assert!(
+            info.iter().any(|t| t.summary.name == "misc" && t.muted),
+            "{info:?}"
+        );
+        assert_eq!(
+            states(&db, ids[0]),
+            vec![("other".into(), "accepted")],
+            "others untouched"
+        );
+    }
+
+    #[test]
+    fn merging_keeps_the_stronger_decision_and_the_mute() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (_, ids) = feed_with_entries(&mut db, "u", 4);
+        let set = |id, tag, state| {
+            db.set_entry_tag(id, tag, state, TagSource::Category)
+                .unwrap();
+        };
+        set(ids[0], "js", TagState::Accepted);
+        set(ids[0], "JavaScript", TagState::Suggested);
+        set(ids[1], "js", TagState::Rejected);
+        set(ids[1], "JavaScript", TagState::Auto);
+        set(ids[2], "js", TagState::Suggested);
+        set(ids[2], "JavaScript", TagState::Auto);
+        set(ids[3], "js", TagState::Accepted);
+        set(ids[3], "JavaScript", TagState::Rejected); // a tie: the target's
+        db.set_tag_muted("js", true).unwrap();
+        db.rename_tag("js", Some("JavaScript")).unwrap();
+        let got: Vec<_> = ids.iter().map(|&id| states(&db, id)).collect();
+        assert_eq!(
+            got,
+            vec![
+                vec![("JavaScript".into(), "accepted")],
+                vec![("JavaScript".into(), "rejected")],
+                vec![("JavaScript".into(), "auto")],
+                vec![("JavaScript".into(), "rejected")],
+            ]
+        );
+        assert!(
+            db.tag_list().unwrap().iter().all(|t| t.muted),
+            "mute carried over"
+        );
+    }
+
+    #[test]
+    fn retag_judges_tags_on_their_full_history() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 30);
+        let guids: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let misc = vec![suggestion("misc", TagSource::Category, false)];
+        for g in &guids {
+            db.suggest_tags(f.id, &[(g.as_str(), misc.clone())])
+                .unwrap();
+        }
+        // The user removed it from 5 of 30: mostly kept.
+        for &id in &ids[..5] {
+            db.set_entry_tag(id, "misc", TagState::Rejected, TagSource::User)
+                .unwrap();
+        }
+        db.retag(|_, _| misc.clone()).unwrap();
+        let auto = ids[5..]
+            .iter()
+            .filter(|&&id| states(&db, id) == vec![("misc".to_string(), "auto")])
+            .count();
+        assert_eq!(auto, 25, "still applied everywhere it was");
+        assert_eq!(states(&db, ids[0]), vec![("misc".into(), "rejected")]);
+    }
+
+    #[test]
+    fn retag_keeps_what_the_users_tags_imply_and_stored_categories() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(
+            f.id,
+            &[NewEntry {
+                guid: "1".into(),
+                title: "t".into(),
+                categories: vec!["Gaming".into()],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let id = db.entry_id(f.id, "1").unwrap().unwrap();
+        db.set_entry_tag(id, "tokio", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.suggest_entry_tags(id, f.id, &[suggestion("rust", TagSource::Implied, false)])
+            .unwrap();
+        // What retag's tagger would return: implications of the user's tags,
+        // and categories (when on) from what was stored with the entry.
+        let retag = |categories_on: bool| {
+            db.retag(|s, _| {
+                let mut out: Vec<Suggestion> = Vec::new();
+                if s.tags.contains(&"tokio".to_string()) {
+                    out.push(suggestion("rust", TagSource::Implied, false));
+                }
+                if categories_on {
+                    out.extend(
+                        s.categories
+                            .iter()
+                            .map(|c| suggestion(c, TagSource::Category, false)),
+                    );
+                }
+                out
+            })
+            .unwrap()
+        };
+        retag(false);
+        assert_eq!(
+            states(&db, id),
+            vec![("rust".into(), "auto"), ("tokio".into(), "accepted")],
+            "categories off: the category tag goes, the implied one stays"
+        );
+        retag(true);
+        assert_eq!(
+            states(&db, id),
+            vec![
+                ("Gaming".into(), "auto"),
+                ("rust".into(), "auto"),
+                ("tokio".into(), "accepted")
+            ],
+            "categories back on: restored from the entry's own"
+        );
+    }
+
+    #[test]
+    fn tag_list_tells_apart_non_ascii_case() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 1);
+        db.set_feed_tags(f.id, &["Ärger".into()]).unwrap();
+        db.set_entry_tag(ids[0], "ärger", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_tag_muted("ärger", true).unwrap();
+        let tags = db.tag_list().unwrap();
+        let get = |name: &str| tags.iter().find(|t| t.summary.name == name).unwrap();
+        assert_eq!((get("Ärger").feeds, get("Ärger").muted), (1, false));
+        assert_eq!((get("ärger").feeds, get("ärger").muted), (0, true));
     }
 
     fn suggestion(tag: &str, source: TagSource, accept: bool) -> Suggestion {
@@ -2735,6 +3000,15 @@ mod tests {
             vec![("noisy".into(), "rejected"), ("Tech".into(), "auto")],
             "a keyword naming a feed tag"
         );
+        let categories: Vec<(i64, String)> = db
+            .conn
+            .prepare("SELECT entry_id, name FROM entry_categories")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(categories, vec![(1, "cat".into())], "categories kept apart");
     }
 
     #[test]

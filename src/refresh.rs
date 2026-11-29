@@ -490,7 +490,7 @@ pub fn store(
                         s.extend(tagger.learned_suggestions(model, &e.terms, lookup, docs));
                     }
                 }
-                let s = tagger.finish(&feed.title, s);
+                let s = tagger.finish(&feed.title, s, &[]);
                 if !s.is_empty() {
                     suggestions.push((e.guid.as_str(), s));
                 }
@@ -563,7 +563,7 @@ pub fn store_page(
         return Ok(0);
     };
     let feed_title = db.feed(entry.feed_id)?.map(|f| f.title).unwrap_or_default();
-    let suggestions = tagger.finish(&feed_title, suggestions);
+    let suggestions = tagger.finish(&feed_title, suggestions, &[]);
     db.suggest_entry_tags(entry.id, entry.feed_id, &suggestions)
 }
 

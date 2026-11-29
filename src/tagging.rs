@@ -82,6 +82,8 @@ pub struct Subject<'a> {
     pub feed_url: &'a str,
     pub feed_title: &'a str,
     pub categories: &'a [String],
+    /// Tags the user already gave the entry (for what they imply).
+    pub tags: &'a [String],
 }
 
 impl<'a> Subject<'a> {
@@ -94,6 +96,7 @@ impl<'a> Subject<'a> {
             feed_url: &feed.url,
             feed_title: &feed.title,
             categories: &entry.categories,
+            tags: &[],
         }
     }
 }
@@ -250,9 +253,15 @@ impl Tagger {
     /// junk dropped (except from rules, which the user wrote), duplicates
     /// merged (an `accept` wins), keywords dropped that are part of another
     /// of the entry's tags ("grand theft" beside "Grand Theft Auto",
-    /// "union" beside "unions"), and implied tags added with the source and
-    /// `accept` of the tag implying them.
-    pub fn finish(&self, feed_title: &str, suggestions: Vec<Suggestion>) -> Vec<Suggestion> {
+    /// "union" beside "unions"), and implied tags added (source `Implied`)
+    /// for them and for the tags the user already gave the entry (`kept`).
+    /// An implied tag is accepted when what implies it is.
+    pub fn finish(
+        &self,
+        feed_title: &str,
+        suggestions: Vec<Suggestion>,
+        kept: &[String],
+    ) -> Vec<Suggestion> {
         let mut out: Vec<Suggestion> = Vec::new();
         let add = |out: &mut Vec<Suggestion>, s: Suggestion| match out
             .iter_mut()
@@ -284,20 +293,22 @@ impl Tagger {
                     .iter()
                     .any(|o| o.windows(words.len()).any(|w| w == words.as_slice()))
         });
-        let mut i = 0;
-        while i < out.len() {
-            let parent = out[i].clone();
-            for tag in self.implied(&parent.tag) {
-                add(
-                    &mut out,
-                    Suggestion {
-                        tag,
-                        source: parent.source,
-                        accept: parent.accept,
-                    },
-                );
-            }
-            i += 1;
+        let mut implied = Vec::new();
+        for s in &out {
+            implied.extend(self.implied(&s.tag).into_iter().map(|t| (t, s.accept)));
+        }
+        for tag in kept {
+            implied.extend(self.implied(tag).into_iter().map(|t| (t, false)));
+        }
+        for (tag, accept) in implied {
+            add(
+                &mut out,
+                Suggestion {
+                    tag,
+                    source: TagSource::Implied,
+                    accept,
+                },
+            );
         }
         out
     }
@@ -339,7 +350,7 @@ impl Tagger {
             out.extend(self.keyword_suggestions(subject, &terms, lookup, docs, known, boilerplate));
             out.extend(self.learned_suggestions(model, &terms, lookup, docs));
         }
-        self.finish(subject.feed_title, out)
+        self.finish(subject.feed_title, out, subject.tags)
     }
 
     /// Keyword suggestions per entry; 0 when they are off.
@@ -767,6 +778,7 @@ mod tests {
             feed_url: "https://github.com/rust-lang/rust/releases.atom",
             feed_title: "Rust releases",
             categories,
+            tags: &[],
         }
     }
 
@@ -953,6 +965,7 @@ mod tests {
                 suggestion("autos", TagSource::Keyword),       // "auto", stemmed
                 suggestion("theft ring", TagSource::Keyword),  // not part of it
             ],
+            &["Async".into(), "kubernetes".into()], // the user's own
         );
         assert_eq!(
             tags(&s),
@@ -962,11 +975,14 @@ mod tests {
                 ("misc".into(), "rule", false),
                 ("Grand Theft Auto".into(), "category", false),
                 ("theft ring".into(), "keyword", false),
-                ("rust".into(), "rule", true),
-                ("async".into(), "rule", true),
-                ("concurrency".into(), "rule", true),
-            ]
+                ("rust".into(), "implied", true),
+                ("async".into(), "implied", true),
+                ("concurrency".into(), "implied", true),
+            ],
+            "implied tags have their own source; the user's async adds nothing new"
         );
+        let mine = tagger.finish("t", vec![], &["Async".into()]);
+        assert_eq!(tags(&mine), vec![("concurrency".into(), "implied", false)]);
         assert_eq!(
             tagger.canonical(" #Ecmascript ").as_deref(),
             Some("javascript")

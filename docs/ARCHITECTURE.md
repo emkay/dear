@@ -68,7 +68,9 @@ Main tables:
   `deleted_entries` (feed + guid of entries cleanup deleted, so a feed still
   listing them doesn't bring them back).
 - `tags`, `feed_tags` (tags you set on feeds), `entry_tags` (tags on single
-  entries, with a `state` and a `source`; see below).
+  entries, with a `state` and a `source`; see below), and
+  `entry_categories` (each entry's own `<category>` values, so category tags
+  can be recomputed).
 - `entries_fts`: an FTS5 index (contentless, Porter stemming) of titles and
   text, filled from Rust because the HTML is turned into text first.
 - `term_df`: in how many entries each keyword term occurs, for TF-IDF.
@@ -144,8 +146,13 @@ Feed tags apply to all of a feed's entries. Entry tags have a `state`:
 | `suggested` | waiting for you; shown as `~N` |
 | `rejected`  | removed or rejected; never suggested again |
 
-and a `source`: `category`, `rule`, `keyword`, `learned`, `page`, `plugin`
-or `user`.
+and a `source`: `category`, `rule`, `keyword`, `learned`, `page`, `plugin`,
+`implied` or `user`.
+
+Renaming a tag onto another merges them; where an entry has both, the
+stronger decision stays (yours, accepted or rejected, over auto over
+suggested), and a mute carries over. Clearing a tag's name removes it from
+its feeds and rejects it on its entries, so refreshes don't bring it back.
 
 ### Where tags come from
 
@@ -170,8 +177,8 @@ dropped unless a rule produced it (built-in names like "Uncategorized", your
 `ignore` list, names without letters, the feed's own name, more than 40
 characters or 4 words); duplicates by key merge (an `accept` wins); keywords
 that are part of another of the entry's tags go ("grand theft" beside
-"Grand Theft Auto"); and `[tags.implies]` adds implied tags, transitively,
-with the source of the tag implying them.
+"Grand Theft Auto"); and `[tags.implies]` adds implied tags (source
+`implied`), transitively, for these and for the tags you gave the entry.
 
 ### Applied or suggested
 
@@ -188,8 +195,11 @@ with the source of the tag implying them.
   stored.
 
 A tag only moves up (suggested, auto, accepted); a rejection is never
-undone. `dear retag` recomputes the undecided (suggested and auto) category,
-rule, keyword and learned tags of every stored entry.
+undone. `dear retag` recomputes every stored entry's tags (categories from
+`entry_categories`, implications from your tags too) and adds them as a
+refresh would; only then does it remove undecided (suggested and auto)
+category, rule, keyword, learned and implied tags it no longer finds, so
+`may_auto` sees the full history for every entry.
 
 ### Keywords
 
