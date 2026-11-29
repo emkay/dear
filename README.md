@@ -10,9 +10,9 @@ cargo install --path .
 dear                                  # start the TUI
 dear add https://blog.rust-lang.org/feed.xml --tag rust
 dear import subscriptions.opml        # or: dear export [file.opml]
-dear refresh | list | stats | cleanup [--days N]
+dear refresh | list | remove ID | stats | cleanup [--days N]
 dear retag                            # re-tag stored entries after changing [tags]
-dear implications                     # propose [tags.implies] from your tags
+dear implications                     # propose [tags.implies] / [tags.aliases]
 dear keys | plugins | paths
 ```
 
@@ -25,7 +25,7 @@ dear keys | plugins | paths
 | `J` / `K`, `N`            | next / previous entry, next unread  |
 | `a` / `e` / `d`           | add / edit (rename tag) / delete    |
 | `r` / `R`                 | refresh feed / all                  |
-| `m` / `M`, `f`            | toggle read / mark all read, star   |
+| `m` / `M`, `f`            | toggle read / mark list read, star  |
 | `x` / `X`                 | archive entry / everything listed   |
 | `t`                       | entry tags: keep, remove, add       |
 | `/`, `s`                  | filter list, full-text search       |
@@ -39,7 +39,9 @@ Every key can be rebound under `[keys]`; `dear keys` lists actions.
 Optional TOML at the path `dear paths` prints. Every option is described in
 [`config.example.toml`](config.example.toml): refresh interval, cleanup of
 old entries, reader width and spacing, high contrast and colours (`NO_COLOR`
-is honoured), plugins, tags and keys.
+is honoured), plugins, tags and keys. Feeds are only fetched from the public
+internet unless their host looks local (an IP, `nas`, `*.local`, ...) or is
+listed in `private_hosts`.
 
 ## Tags
 
