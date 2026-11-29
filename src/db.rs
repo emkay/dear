@@ -10,8 +10,8 @@ use rusqlite::{
 };
 
 use crate::model::{
-    Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagSource, TagState,
-    TagSummary, tag_name,
+    AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagInfo, TagSource,
+    TagState, TagSummary, tag_name,
 };
 use crate::tagging::{Subject, plain_text};
 
@@ -147,6 +147,23 @@ CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
     DELETE FROM entries_fts WHERE rowid = old.id;
 END;
 "#,
+    // 14: tags are applied automatically ('auto') instead of waiting to be
+    // accepted, and can be muted (only ever suggested). Pending suggestions
+    // become auto tags the way new ones would: keywords only for tags
+    // already in use, and not for tags the user mostly rejected.
+    r#"
+ALTER TABLE tags ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+UPDATE entry_tags SET state = 'auto'
+WHERE state = 'suggested'
+  AND (source != 'keyword'
+       OR tag_id IN (SELECT tag_id FROM feed_tags)
+       OR tag_id IN (SELECT tag_id FROM entry_tags WHERE state = 'accepted'))
+  AND tag_id NOT IN (
+    SELECT tag_id FROM entry_tags
+    WHERE source != 'user' AND state != 'suggested'
+    GROUP BY tag_id
+    HAVING COUNT(*) >= 5 AND 2 * SUM(state = 'rejected') > COUNT(*));
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -271,23 +288,79 @@ fn forget_documents<P: rusqlite::Params>(conn: &Connection, filter: &str, params
 }
 
 /// Remove tags nothing uses any more. Tags with only rejected suggestions
-/// are kept, so the rejection is remembered.
+/// are kept, so the rejection is remembered, and so are muted tags.
 fn prune_tags(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM feed_tags) \
+        "DELETE FROM tags WHERE muted = 0 AND id NOT IN (SELECT tag_id FROM feed_tags) \
          AND id NOT IN (SELECT tag_id FROM entry_tags)",
         [],
     )?;
     Ok(())
 }
 
-/// Ids of entries tagged `?1` directly (accepted).
+/// Ids of entries tagged `?1` directly (accepted or applied automatically).
 const ENTRIES_WITH_TAG: &str = "SELECT et.entry_id FROM entry_tags et \
-     JOIN tags t ON t.id = et.tag_id WHERE t.name = ?1 AND et.state = 'accepted'";
+     JOIN tags t ON t.id = et.tag_id WHERE t.name = ?1 AND et.state IN ('accepted', 'auto')";
 
-/// Record suggestions for one entry. New tags start as suggested (or
-/// accepted for `accept` rules); an existing decision is never undone, except
-/// that an `accept` rule upgrades a pending suggestion. Tags the entry's feed
+/// Entry tags that count as decided by dear: applied automatically, or
+/// suggested and then accepted or rejected (tags the user added don't
+/// count). `?1` is the tag id; `?2` a feed id to limit it to, or NULL.
+const AUTO_STATS: &str = "SELECT COUNT(*), COALESCE(SUM(state = 'rejected'), 0) \
+     FROM entry_tags WHERE tag_id = ?1 AND source != 'user' AND state != 'suggested' \
+       AND (?2 IS NULL OR entry_id IN (SELECT id FROM entries WHERE feed_id = ?2))";
+
+fn auto_stats(conn: &Connection, tag_id: i64, feed_id: Option<i64>) -> rusqlite::Result<AutoStats> {
+    conn.query_row(AUTO_STATS, params![tag_id, feed_id], |r| {
+        Ok(AutoStats {
+            applied: r.get(0)?,
+            removed: r.get(1)?,
+        })
+    })
+}
+
+/// Whether a suggestion of tag `tag_id` from `source` for entry `entry_id`
+/// of `feed_id` may be applied without asking. Not for muted tags, nor for
+/// tags the user mostly removes (from this feed if there's enough to go on,
+/// else anywhere). Keywords are just words, so they are only applied when
+/// they name a tag that is already in use.
+fn may_auto(
+    conn: &Connection,
+    tag_id: i64,
+    entry_id: i64,
+    feed_id: i64,
+    source: TagSource,
+) -> rusqlite::Result<bool> {
+    let muted: bool = conn.query_row("SELECT muted FROM tags WHERE id = ?1", [tag_id], |r| {
+        r.get(0)
+    })?;
+    if muted {
+        return Ok(false);
+    }
+    if source == TagSource::Keyword {
+        let in_use: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = ?1) \
+                 OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = ?1 AND entry_id != ?2 \
+                            AND state IN ('accepted', 'auto'))",
+            params![tag_id, entry_id],
+            |r| r.get(0),
+        )?;
+        if !in_use {
+            return Ok(false);
+        }
+    }
+    let here = auto_stats(conn, tag_id, Some(feed_id))?;
+    let stats = if here.known() {
+        here
+    } else {
+        auto_stats(conn, tag_id, None)?
+    };
+    Ok(!stats.demoted())
+}
+
+/// Record suggestions for one entry. New tags are applied automatically
+/// (see `may_auto`), or else suggested; `accept` rules apply theirs as
+/// accepted. An existing decision is never undone, but a tag can move up:
+/// suggested to auto or accepted, auto to accepted. Tags the entry's feed
 /// already has are skipped.
 fn add_suggestions(
     conn: &Connection,
@@ -302,19 +375,24 @@ fn add_suggestions(
             continue;
         };
         conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+        let tag_id: i64 =
+            conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
         let state = if s.accept {
             TagState::Accepted
+        } else if may_auto(conn, tag_id, entry_id, feed_id, s.source)? {
+            TagState::Auto
         } else {
             TagState::Suggested
         };
         added += conn.execute(
             "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
-             SELECT ?1, t.id, ?3, ?4 FROM tags t WHERE t.name = ?2 \
-               AND NOT EXISTS (SELECT 1 FROM feed_tags WHERE feed_id = ?5 AND tag_id = t.id) \
+             SELECT ?1, ?2, ?3, ?4 \
+             WHERE NOT EXISTS (SELECT 1 FROM feed_tags WHERE feed_id = ?5 AND tag_id = ?2) \
              ON CONFLICT (entry_id, tag_id) DO UPDATE \
                SET state = excluded.state, source = excluded.source \
-               WHERE state = 'suggested' AND excluded.state = 'accepted'",
-            params![entry_id, name, state.as_str(), s.source.as_str(), feed_id],
+               WHERE (state = 'suggested' AND excluded.state IN ('auto', 'accepted')) \
+                  OR (state = 'auto' AND excluded.state = 'accepted')",
+            params![entry_id, tag_id, state.as_str(), s.source.as_str(), feed_id],
         )?;
     }
     Ok(added)
@@ -627,8 +705,8 @@ impl Db {
         Ok(usize::try_from(n).unwrap_or_default())
     }
 
-    /// Every tag in use (by a feed, or accepted on an entry), with counts
-    /// over the entries it covers, sorted by name.
+    /// Every tag in use (by a feed, or on an entry), and muted ones, with
+    /// counts over the entries it covers, sorted by name.
     pub fn tag_summaries(&self) -> Result<Vec<TagSummary>> {
         let mut stmt = self.conn.prepare(
             // `read` comes along in `tagged`, so the feed side is answered
@@ -638,13 +716,15 @@ impl Db {
                  JOIN entries e ON e.feed_id = ft.feed_id \
                UNION \
                SELECT et.tag_id, et.entry_id, e.read FROM entry_tags et \
-                 JOIN entries e ON e.id = et.entry_id WHERE et.state = 'accepted') \
+                 JOIN entries e ON e.id = et.entry_id WHERE et.state IN ('accepted', 'auto')) \
              SELECT t.name, t.collapsed, COUNT(tagged.entry_id), \
                COALESCE(SUM(CASE WHEN tagged.read = 0 THEN 1 ELSE 0 END), 0) \
              FROM tags t \
                LEFT JOIN tagged ON tagged.tag_id = t.id \
              WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
-                OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id AND state = 'accepted') \
+                OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id \
+                           AND state IN ('accepted', 'auto')) \
+                OR t.muted = 1 \
              GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -656,6 +736,85 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every tag for the Tags tab: `tag_summaries` plus how many feeds have
+    /// it, whether it's muted, how automatic tagging went, and its newest
+    /// entry. Sorted by name.
+    pub fn tag_list(&self) -> Result<Vec<TagInfo>> {
+        let mut extra: HashMap<String, (i64, bool, AutoStats, Option<String>)> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, t.name, t.muted, \
+                   (SELECT COUNT(*) FROM feed_tags WHERE tag_id = t.id), \
+                   (SELECT MAX(COALESCE(e.published, e.fetched_at)) FROM entries e \
+                    WHERE e.feed_id IN (SELECT feed_id FROM feed_tags WHERE tag_id = t.id) \
+                       OR e.id IN (SELECT entry_id FROM entry_tags WHERE tag_id = t.id \
+                                   AND state IN ('accepted', 'auto'))) \
+                 FROM tags t",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, name, muted, feeds, latest) = row?;
+                let auto = auto_stats(&self.conn, id, None)?;
+                extra.insert(name.to_lowercase(), (feeds, muted, auto, latest));
+            }
+        }
+        Ok(self
+            .tag_summaries()?
+            .into_iter()
+            .map(|summary| {
+                let (feeds, muted, auto, latest) = extra
+                    .remove(&summary.name.to_lowercase())
+                    .unwrap_or_default();
+                TagInfo {
+                    summary,
+                    feeds,
+                    muted,
+                    auto,
+                    latest,
+                }
+            })
+            .collect())
+    }
+
+    /// Mute or unmute tag `name`. A muted tag is only ever suggested, never
+    /// applied automatically; muting turns the entries it was applied to
+    /// automatically back into suggestions. Returns how many entries that
+    /// was (0 if there is no such tag).
+    pub fn set_tag_muted(&self, name: &str, muted: bool) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let Some(id) = tx
+            .query_row("SELECT id FROM tags WHERE name = ?1", [name], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+        else {
+            return Ok(0);
+        };
+        tx.execute(
+            "UPDATE tags SET muted = ?2 WHERE id = ?1",
+            params![id, muted],
+        )?;
+        let n = if muted {
+            tx.execute(
+                "UPDATE entry_tags SET state = 'suggested' WHERE tag_id = ?1 AND state = 'auto'",
+                [id],
+            )?
+        } else {
+            0
+        };
+        prune_tags(&tx)?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Store suggestions for entries of `feed_id`, found by guid (entries
@@ -749,13 +908,13 @@ impl Db {
     }
 
     /// Re-run `suggest` (rules and keywords) over every stored entry:
-    /// pending rule and keyword suggestions are recomputed; accepted and
-    /// rejected tags are kept.
+    /// rule, keyword and learned tags the user hasn't decided on (suggested
+    /// or auto) are recomputed; accepted and rejected tags are kept.
     /// Returns how many tags were suggested or applied.
     pub fn retag(&self, suggest: impl Fn(&Subject<'_>) -> Vec<Suggestion>) -> Result<usize> {
         let tx = self.write_tx()?;
         tx.execute(
-            "DELETE FROM entry_tags WHERE state = 'suggested' \
+            "DELETE FROM entry_tags WHERE state IN ('suggested', 'auto') \
              AND source IN ('rule', 'keyword', 'learned')",
             [],
         )?;
@@ -1116,7 +1275,7 @@ impl Db {
             let (id, name, state) = row?;
             let slot = by_entry.entry(id).or_default();
             match TagState::from_db(&state) {
-                TagState::Accepted => slot.0.push(name),
+                TagState::Accepted | TagState::Auto => slot.0.push(name),
                 _ => slot.1.push(name),
             }
         }
@@ -1742,6 +1901,7 @@ mod tests {
             suggestion("rust", TagSource::Category, false),
             suggestion("tech", TagSource::Category, false), // the feed already has it
             suggestion("news", TagSource::Rule, true),
+            suggestion("zebra", TagSource::Keyword, false), // a word no tag uses
         ];
         db.suggest_tags(
             f.id,
@@ -1753,12 +1913,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             states(&db, id),
-            vec![("news".into(), "accepted"), ("rust".into(), "suggested")]
+            vec![
+                ("news".into(), "accepted"),
+                ("rust".into(), "auto"),
+                ("zebra".into(), "suggested")
+            ]
         );
         let e = db.entry(id).unwrap().unwrap();
         assert_eq!(
             (e.tags, e.suggested),
-            (vec!["news".to_string()], vec!["rust".to_string()])
+            (
+                vec!["news".to_string(), "rust".to_string()],
+                vec!["zebra".to_string()]
+            )
         );
 
         // Decisions stick: a later suggestion doesn't undo a rejection, and
@@ -1766,6 +1933,8 @@ mod tests {
         db.set_entry_tag(id, "rust", TagState::Rejected, TagSource::User)
             .unwrap();
         db.set_entry_tag(id, "news", TagState::Rejected, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(id, "zebra", TagState::Rejected, TagSource::User)
             .unwrap();
         db.suggest_tags(
             f.id,
@@ -1780,7 +1949,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             states(&db, id),
-            vec![("news".into(), "rejected"), ("rust".into(), "rejected")]
+            vec![
+                ("news".into(), "rejected"),
+                ("rust".into(), "rejected"),
+                ("zebra".into(), "rejected")
+            ]
         );
         let e = db.entry(id).unwrap().unwrap();
         assert!(
@@ -1788,16 +1961,18 @@ mod tests {
             "rejected tags are hidden"
         );
 
-        db.suggest_tags(
-            f.id,
-            &[("1", vec![suggestion("async", TagSource::Category, false)])],
-        )
-        .unwrap();
-        db.suggest_tags(
-            f.id,
-            &[("1", vec![suggestion("async", TagSource::Rule, true)])],
-        )
-        .unwrap();
+        // Tags move up: suggested, auto, accepted.
+        let suggest = |s: Suggestion| db.suggest_tags(f.id, &[("1", vec![s])]).unwrap();
+        suggest(suggestion("async", TagSource::Keyword, false));
+        assert!(states(&db, id).contains(&("async".into(), "suggested")));
+        suggest(suggestion("async", TagSource::Category, false));
+        assert!(states(&db, id).contains(&("async".into(), "auto")));
+        suggest(suggestion("async", TagSource::Keyword, false));
+        assert!(
+            states(&db, id).contains(&("async".into(), "auto")),
+            "never down"
+        );
+        suggest(suggestion("async", TagSource::Rule, true));
         assert!(
             states(&db, id).contains(&("async".into(), "accepted")),
             "accept rule upgrades"
@@ -1806,6 +1981,175 @@ mod tests {
         // Rejected-only tags survive pruning, so the rejection is remembered.
         db.set_feed_tags(f.id, &[]).unwrap();
         assert!(db.entry_tags(id).unwrap().iter().any(|t| t.tag == "rust"));
+    }
+
+    /// A feed with `n` entries ("0", "1", ...) and their ids.
+    fn feed_with_entries(db: &mut Db, url: &str, n: usize) -> (Feed, Vec<i64>) {
+        let f = db.add_feed(url, "t").unwrap();
+        let guids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let entries: Vec<NewEntry> = guids.iter().map(|g| entry(g)).collect();
+        db.insert_entries(f.id, &entries).unwrap();
+        let ids = guids
+            .iter()
+            .map(|g| db.entry_id(f.id, g).unwrap().unwrap())
+            .collect();
+        (f, ids)
+    }
+
+    #[test]
+    fn keywords_are_applied_only_for_tags_in_use() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 3);
+        let kw = |tag: &str| vec![suggestion(tag, TagSource::Keyword, false)];
+        db.suggest_tags(f.id, &[("0", kw("tokio"))]).unwrap();
+        assert_eq!(states(&db, ids[0]), vec![("tokio".into(), "suggested")]);
+        // A suggestion alone doesn't make the tag "in use"...
+        db.suggest_tags(f.id, &[("1", kw("tokio"))]).unwrap();
+        assert_eq!(states(&db, ids[1]), vec![("tokio".into(), "suggested")]);
+        // ...but tagging an entry with it does.
+        db.set_entry_tag(ids[0], "tokio", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.suggest_tags(f.id, &[("2", kw("tokio"))]).unwrap();
+        assert_eq!(states(&db, ids[2]), vec![("tokio".into(), "auto")]);
+        // So does a feed having it.
+        let (g, other) = feed_with_entries(&mut db, "v", 1);
+        db.set_feed_tags(f.id, &["Async".into()]).unwrap();
+        db.suggest_tags(g.id, &[("0", kw("async"))]).unwrap();
+        assert_eq!(states(&db, other[0]), vec![("Async".into(), "auto")]);
+    }
+
+    #[test]
+    fn tags_the_user_keeps_removing_are_only_suggested() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 8);
+        let (g, other) = feed_with_entries(&mut db, "v", 1);
+        let cat = |tag: &str| vec![suggestion(tag, TagSource::Category, false)];
+        let guids: Vec<String> = (0..8).map(|i| i.to_string()).collect();
+        for g in &guids[..5] {
+            db.suggest_tags(f.id, &[(g.as_str(), cat("misc"))]).unwrap();
+        }
+        // Removing 3 of 5 is more than half.
+        for &id in &ids[..3] {
+            db.set_entry_tag(id, "misc", TagState::Rejected, TagSource::User)
+                .unwrap();
+        }
+        db.suggest_tags(f.id, &[("5", cat("misc"))]).unwrap();
+        assert_eq!(states(&db, ids[5]), vec![("misc".into(), "suggested")]);
+        // Other feeds go by the tag's overall record when they have none.
+        db.suggest_tags(g.id, &[("0", cat("misc"))]).unwrap();
+        assert_eq!(states(&db, other[0]), vec![("misc".into(), "suggested")]);
+        let info = db.tag_list().unwrap();
+        let misc = info.iter().find(|t| t.summary.name == "misc").unwrap();
+        assert_eq!(
+            misc.auto,
+            AutoStats {
+                applied: 5,
+                removed: 3
+            }
+        );
+        assert!(misc.auto.demoted());
+
+        // Accepting suggestions counts in its favor again (3 of 7 removed).
+        db.set_entry_tag(ids[5], "misc", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(other[0], "misc", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.suggest_tags(f.id, &[("6", cat("misc"))]).unwrap();
+        assert_eq!(states(&db, ids[6]), vec![("misc".into(), "auto")]);
+
+        // Tags the user added themselves don't count either way.
+        db.set_entry_tag(ids[7], "mine", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(ids[7], "mine", TagState::Rejected, TagSource::User)
+            .unwrap();
+        let mine = db.tag_list().unwrap();
+        assert!(mine.iter().all(|t| t.summary.name != "mine"), "{mine:?}");
+    }
+
+    #[test]
+    fn muted_tags_are_only_suggested() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 2);
+        let cat = vec![suggestion("misc", TagSource::Category, false)];
+        db.suggest_tags(f.id, &[("0", cat.clone())]).unwrap();
+        assert_eq!(states(&db, ids[0]), vec![("misc".into(), "auto")]);
+
+        assert_eq!(db.set_tag_muted("MISC", true).unwrap(), 1);
+        assert_eq!(states(&db, ids[0]), vec![("misc".into(), "suggested")]);
+        db.suggest_tags(f.id, &[("1", cat.clone())]).unwrap();
+        assert_eq!(states(&db, ids[1]), vec![("misc".into(), "suggested")]);
+        // Listed (so it can be unmuted) and kept even when nothing uses it.
+        db.set_entry_tag(ids[0], "misc", TagState::Rejected, TagSource::User)
+            .unwrap();
+        db.delete_feed(f.id).unwrap();
+        let tags = db.tag_list().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0].muted);
+
+        db.set_tag_muted("misc", false).unwrap();
+        assert!(db.tag_list().unwrap().is_empty(), "pruned once unmuted");
+        assert_eq!(db.set_tag_muted("nope", true).unwrap(), 0);
+    }
+
+    #[test]
+    fn tag_list_counts_feeds_and_latest_entry() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, _) = feed_with_entries(&mut db, "u", 1);
+        let (g, ids) = feed_with_entries(&mut db, "v", 1);
+        db.set_feed_tags(f.id, &["Tech".into()]).unwrap();
+        db.set_feed_tags(g.id, &["Tech".into()]).unwrap();
+        db.set_entry_tag(ids[0], "solo", TagState::Accepted, TagSource::User)
+            .unwrap();
+        let tags = db.tag_list().unwrap();
+        let summary: Vec<_> = tags
+            .iter()
+            .map(|t| (t.summary.name.as_str(), t.feeds, t.summary.total))
+            .collect();
+        assert_eq!(summary, vec![("solo", 0, 1), ("Tech", 2, 2)]);
+        assert!(tags.iter().all(|t| t.latest.is_some()));
+    }
+
+    #[test]
+    fn upgrading_applies_pending_suggestions() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Every migration before the one that added auto tags.
+        let before = MIGRATIONS.len() - 1;
+        for m in &MIGRATIONS[..before] {
+            conn.execute_batch(m).unwrap();
+        }
+        conn.pragma_update(None, "user_version", before as i64)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO feeds (id, url, title, created_at) VALUES (1, 'u', 't', ''); \
+             INSERT INTO tags (id, name) VALUES (1, 'cat'), (2, 'word'), (3, 'Tech'), \
+               (4, 'noisy'); \
+             INSERT INTO feed_tags VALUES (1, 3); \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8) \
+             INSERT INTO entries (id, feed_id, guid, title, content, fetched_at) \
+               SELECT i, 1, i, 't', '', '' FROM n; \
+             INSERT INTO entry_tags VALUES \
+               (1, 1, 'suggested', 'category'), (1, 2, 'suggested', 'keyword'), \
+               (2, 3, 'suggested', 'keyword'), (1, 4, 'suggested', 'page'); \
+             INSERT INTO entry_tags \
+               SELECT id, 4, 'rejected', 'page' FROM entries WHERE id BETWEEN 2 AND 5; \
+             INSERT INTO entry_tags \
+               SELECT id, 4, 'accepted', 'page' FROM entries WHERE id >= 6;",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(
+            states(&db, 1),
+            vec![
+                ("cat".into(), "auto"),
+                ("noisy".into(), "suggested"), // rejected 4 times out of 7
+                ("word".into(), "suggested"),  // a new word
+            ]
+        );
+        assert_eq!(
+            states(&db, 2),
+            vec![("noisy".into(), "rejected"), ("Tech".into(), "auto")],
+            "a keyword naming a feed tag"
+        );
     }
 
     #[test]

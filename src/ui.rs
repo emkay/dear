@@ -32,6 +32,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         View::Starred => draw_entries(frame, app, body, "Starred", true),
         View::Tag { name } => draw_entries(frame, app, body, &name, true),
         View::Feeds => draw_feeds(frame, app, body),
+        View::Tags => draw_tags(frame, app, body),
         View::Entries { feed_id } => {
             let title = app
                 .feeds
@@ -117,12 +118,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let selected = match app.stack[0] {
         View::Dashboard => 0,
         View::Feeds => 1,
+        View::Tags => 3,
         _ => 2,
     };
     let tabs = Tabs::new(vec![
         format!("1 Dashboard ({})", s.inbox),
         format!("2 Feeds ({})", s.feeds),
         format!("3 Starred ({})", s.starred),
+        "4 Tags".to_string(),
     ])
     .select(selected)
     .highlight_style(Style::new().bold().reversed());
@@ -185,6 +188,16 @@ fn footer_hints(app: &App) -> String {
             (&[Edit], "edit"),
             (&[Delete], "delete"),
             (&[ToggleFold, ToggleFoldAll], "fold/all"),
+            (&[Filter], "filter"),
+            (&[Help], "help"),
+        ],
+        View::Tags => &[
+            (&[Down, Up], "move"),
+            (&[Open], "open"),
+            (&[Edit], "rename"),
+            (&[ToggleMute], "mute"),
+            (&[CycleSort], "sort"),
+            (&[MarkAllRead], "mark read"),
             (&[Filter], "filter"),
             (&[Help], "help"),
         ],
@@ -407,6 +420,76 @@ fn draw_feeds(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// The Tags tab: each tag with its counts, how many feeds have it, and how
+/// automatic tagging went (removed out of applied, and whether it is now
+/// only suggested).
+fn draw_tags(frame: &mut Frame, app: &App, area: Rect) {
+    let name = format!("Tags by {}", app.tag_sort.label());
+    let block = Block::bordered().title(list_title(app, &name, app.tags.len()));
+    if app.tags.is_empty() {
+        let msg = if app.filter.is_empty() {
+            "No tags yet. Tag feeds with the Tags field (Feeds tab), or wait for \
+             entries to be tagged."
+                .to_string()
+        } else {
+            format!(
+                "No tags match the filter. {} clears it.",
+                app.key_hint(Action::Back)
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(app.theme.muted)
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let width = app
+        .tags
+        .iter()
+        .map(|t| t.summary.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(10, 30);
+    let items: Vec<_> = app
+        .tags
+        .iter()
+        .map(|t| {
+            let mut spans = vec![
+                Span::styled(format!("{:>5} ", t.summary.unread), app.theme.accent.bold()),
+                Span::styled(format!("/{:<5} ", t.summary.total), app.theme.muted),
+                Span::styled(format!("{:<width$.width$} ", t.summary.name), app.theme.tag),
+            ];
+            let mut notes = Vec::new();
+            match t.feeds {
+                0 => {}
+                1 => notes.push("1 feed".to_string()),
+                n => notes.push(format!("{n} feeds")),
+            }
+            if t.auto.applied > 0 {
+                notes.push(format!("removed {}/{}", t.auto.removed, t.auto.applied));
+            }
+            spans.push(Span::styled(notes.join(" · "), app.theme.muted));
+            if t.muted {
+                spans.push(Span::styled("  muted", app.theme.key));
+            } else if t.auto.demoted() {
+                spans.push(Span::styled("  suggested only", app.theme.key));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(app.theme.highlight),
+        area,
+        &mut state,
+    );
+}
+
 fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(reader) = &app.reader else {
         return;
@@ -543,6 +626,7 @@ fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize)
         .map(|(i, row)| {
             let (mark, style, note) = match row {
                 PanelRow::Tag(_, source) => ("✓", t.tag, source.as_str()),
+                PanelRow::Auto(_, source) => ("+", t.tag, source.as_str()),
                 PanelRow::Suggested(_, source) => ("?", t.key, source.as_str()),
                 PanelRow::Feed(_) => (" ", t.muted, "feed"),
             };
@@ -561,8 +645,9 @@ fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize)
         lines.push(Line::from(" No tags yet.").style(t.muted));
     }
     lines.push(Line::default());
+    lines.push(Line::from(" ✓ yours  + automatic  ? suggested").style(t.muted));
     lines.push(
-        Line::from(" y accept  n reject/remove  A accept all  a add  Esc close").style(t.muted),
+        Line::from(" y accept/keep  n reject/remove  A all  a add  Esc close").style(t.muted),
     );
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
@@ -591,13 +676,15 @@ fn draw_help(frame: &mut Frame, app: &App) {
         (&[Back], "back (clears a filter first)"),
         (&[NextTab], "next tab"),
         (
-            &[GoDashboard, GoFeeds, GoStarred],
-            "dashboard / feeds / starred",
+            &[GoDashboard, GoFeeds, GoStarred, GoTags],
+            "dashboard / feeds / starred / tags",
         ),
         (&[Add], "add feed"),
         (&[Edit], "edit feed / rename tag"),
         (&[Delete], "delete feed"),
         (&[ToggleFold, ToggleFoldAll], "collapse / expand tag / all"),
+        (&[ToggleMute], "mute / unmute tag (Tags tab)"),
+        (&[CycleSort], "sort tags (Tags tab)"),
         (&[Refresh, RefreshAll], "refresh / refresh all"),
         (&[ToggleRead], "toggle read"),
         (&[MarkAllRead], "mark feed / tag read"),
@@ -715,6 +802,59 @@ mod tests {
         let s = screen_sized(&mut app, 30);
         assert!(s.contains("x  down / scroll"), "{s}");
         assert!(s.contains("(unbound)  search all entries"), "{s}");
+    }
+
+    #[test]
+    fn renders_the_tags_tab() {
+        use crate::model::{TagSource, TagState};
+        let db = Db::open_in_memory().unwrap();
+        let mut app = App::new(db, Registry::default(), Config::default()).unwrap();
+        app.perform(crate::app::Action::GoTags).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("4 Tags") && s.contains("No tags yet"), "{s}");
+
+        let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
+        app.apply_fetch(
+            &feed,
+            Ok(crate::feed::Response::ok(
+                &feed.url,
+                parse(SAMPLE_RSS.as_bytes(), TEST_URL).unwrap(),
+            )),
+        )
+        .unwrap();
+        app.db.set_feed_tags(feed.id, &["Tech".into()]).unwrap();
+        let ids: Vec<i64> = app
+            .db
+            .entries_for_feed(feed.id)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        app.db
+            .set_entry_tag(ids[0], "go", TagState::Auto, TagSource::Category)
+            .unwrap();
+        app.db
+            .set_entry_tag(ids[1], "go", TagState::Rejected, TagSource::Category)
+            .unwrap();
+        app.db.set_tag_muted("go", true).unwrap();
+        app.reload().unwrap();
+        app.status = None;
+        let s = screen(&mut app);
+        assert!(s.contains("Tags by name (2)"), "{s}");
+        assert!(s.contains("1 feed"), "{s}");
+        assert!(s.contains("removed 1/1") && s.contains("muted"), "{s}");
+        assert!(s.contains("i mute") && s.contains("S sort"), "{s}");
+
+        // The panel marks automatic tags.
+        app.db.set_tag_muted("go", false).unwrap();
+        app.db
+            .set_entry_tag(ids[0], "go", TagState::Auto, TagSource::Category)
+            .unwrap();
+        app.perform(crate::app::Action::GoDashboard).unwrap();
+        app.selected = app.entries.iter().position(|e| e.id == ids[0]).unwrap();
+        app.perform(crate::app::Action::EditTags).unwrap();
+        let s = screen(&mut app);
+        assert!(s.contains("+ go") && s.contains("(category)"), "{s}");
     }
 
     #[test]

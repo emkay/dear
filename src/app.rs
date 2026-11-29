@@ -14,7 +14,8 @@ use crate::feed::is_web_url;
 pub use crate::keys::Action;
 use crate::keys::Keymap;
 use crate::model::{
-    Entry, Feed, FeedSummary, Stats, Suggestion, TagSource, TagState, TagSummary, parse_tags,
+    Entry, Feed, FeedSummary, Stats, Suggestion, TagInfo, TagSource, TagState, TagSummary,
+    parse_tags,
 };
 use crate::plugin::Registry;
 use crate::refresh::{self, FetchResult, PageJob};
@@ -29,6 +30,8 @@ pub enum View {
     Feeds,
     /// Starred entries from all feeds.
     Starred,
+    /// Every tag: on feeds, on entries, and muted ones.
+    Tags,
     /// Entries of one feed.
     Entries { feed_id: i64 },
     /// Entries of every feed with a tag.
@@ -86,10 +89,10 @@ enum Key {
 
 /// The feed list: untagged feeds first, then each tag (alphabetically) as a
 /// header row with its feeds under it. A feed with several tags is listed
-/// under each; a tag used only on entries has a row but no feeds. Tag counts
+/// under each; tags used only on entries are left to the Tags tab. Tag counts
 /// come from `tags` (entries of its feeds plus entries tagged directly).
-/// Collapsed tags hide their feeds unless `filtering`, which also drops tags
-/// that neither match `query` nor have a matching feed.
+/// Collapsed tags hide their feeds unless `filtering` (then `feeds` holds
+/// only the matching feeds, and tags without one are dropped).
 fn feed_rows(feeds: &[FeedSummary], tags: &[TagSummary], filtering: Option<&str>) -> Vec<FeedRow> {
     let mut rows: Vec<FeedRow> = feeds
         .iter()
@@ -101,10 +104,7 @@ fn feed_rows(feeds: &[FeedSummary], tags: &[TagSummary], filtering: Option<&str>
             .iter()
             .filter(|s| has_tag(&s.feed, &tag.name))
             .collect();
-        if let Some(q) = filtering
-            && members.is_empty()
-            && !tag.name.to_lowercase().contains(q)
-        {
+        if members.is_empty() {
             continue;
         }
         let collapsed = tag.collapsed && filtering.is_none();
@@ -125,11 +125,51 @@ fn feed_rows(feeds: &[FeedSummary], tags: &[TagSummary], filtering: Option<&str>
     rows
 }
 
+/// How the Tags tab is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TagSort {
+    #[default]
+    Name,
+    /// Most entries first.
+    Count,
+    /// Newest entry first.
+    Recent,
+}
+
+impl TagSort {
+    fn next(self) -> Self {
+        match self {
+            TagSort::Name => TagSort::Count,
+            TagSort::Count => TagSort::Recent,
+            TagSort::Recent => TagSort::Name,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TagSort::Name => "name",
+            TagSort::Count => "count",
+            TagSort::Recent => "recent",
+        }
+    }
+
+    /// Sort `tags` (which come sorted by name, so ties stay by name).
+    fn apply(self, tags: &mut [TagInfo]) {
+        match self {
+            TagSort::Name => {}
+            TagSort::Count => tags.sort_by_key(|t| std::cmp::Reverse(t.summary.total)),
+            TagSort::Recent => tags.sort_by(|a, b| b.latest.cmp(&a.latest)),
+        }
+    }
+}
+
 /// One row of the entry tags panel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelRow {
-    /// On the entry (accepted); can be removed.
+    /// On the entry (accepted by the user); can be removed.
     Tag(String, TagSource),
+    /// Applied automatically; can be kept (accepted) or removed.
+    Auto(String, TagSource),
     /// Waiting for a decision.
     Suggested(String, TagSource),
     /// Comes from the entry's feed; edited with the feed.
@@ -139,7 +179,10 @@ pub enum PanelRow {
 impl PanelRow {
     pub fn tag(&self) -> &str {
         match self {
-            PanelRow::Tag(t, _) | PanelRow::Suggested(t, _) | PanelRow::Feed(t) => t,
+            PanelRow::Tag(t, _)
+            | PanelRow::Auto(t, _)
+            | PanelRow::Suggested(t, _)
+            | PanelRow::Feed(t) => t,
         }
     }
 }
@@ -244,6 +287,9 @@ pub struct App {
     pub feeds: Vec<FeedSummary>,
     /// `feeds` grouped by tag, as shown in the feed list.
     pub rows: Vec<FeedRow>,
+    /// The Tags tab's rows (filtered and sorted), loaded only on that tab.
+    pub tags: Vec<TagInfo>,
+    pub tag_sort: TagSort,
     pub entries: Vec<Entry>,
     pub stats: Stats,
     pub reader: Option<Reader>,
@@ -286,6 +332,8 @@ impl App {
             filter: String::new(),
             feeds: Vec::new(),
             rows: Vec::new(),
+            tags: Vec::new(),
+            tag_sort: TagSort::default(),
             entries: Vec::new(),
             stats: Stats::default(),
             reader: None,
@@ -321,6 +369,10 @@ impl App {
                 FeedRow::Tag { name, .. } => Key::Tag(name.clone()),
                 FeedRow::Feed(s, tag) => Key::Feed(s.feed.id, tag.clone()),
             }),
+            View::Tags => self
+                .tags
+                .get(self.selected)
+                .map(|t| Key::Tag(t.summary.name.clone())),
             View::Dashboard
             | View::Starred
             | View::Entries { .. }
@@ -338,6 +390,7 @@ impl App {
             | View::Tag { .. }
             | View::Search { .. } => self.entries.len(),
             View::Feeds => self.rows.len(),
+            View::Tags => self.tags.len(),
             // The reader steps through the list it was opened from.
             View::Reader { .. } => self.entries.len(),
         }
@@ -359,6 +412,10 @@ impl App {
             View::Dashboard => self.entries = self.db.inbox_entries()?,
             View::Starred => self.entries = self.db.starred_entries()?,
             View::Feeds => {}
+            View::Tags => {
+                self.tags = self.db.tag_list()?;
+                self.tag_sort.apply(&mut self.tags);
+            }
             View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
             View::Tag { name } => self.entries = self.db.entries_for_tag(&name)?,
             View::Search { query } => self.entries = self.db.search_entries(&query)?,
@@ -376,6 +433,9 @@ impl App {
                     matches(&q, &[&s.feed.title, &s.feed.url])
                         || s.feed.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 }),
+                View::Tags => self
+                    .tags
+                    .retain(|t| t.summary.name.to_lowercase().contains(&q)),
                 // The reader keeps the (already filtered) list it came from.
                 View::Reader { .. } => {}
                 _ => self.entries.retain(|e| {
@@ -392,6 +452,10 @@ impl App {
             (View::Feeds, Key::Tag(name)) => self.rows.iter().position(
                 |r| matches!(r, FeedRow::Tag { name: n, .. } if n.eq_ignore_ascii_case(&name)),
             ),
+            (View::Tags, Key::Tag(name)) => self
+                .tags
+                .iter()
+                .position(|t| t.summary.name.eq_ignore_ascii_case(&name)),
             // The same feed under the same tag, else anywhere.
             (View::Feeds, Key::Feed(id, tag)) => self
                 .rows
@@ -429,7 +493,7 @@ impl App {
             | View::Entries { .. }
             | View::Tag { .. }
             | View::Search { .. } => self.entries.get(self.selected),
-            View::Feeds => None,
+            View::Feeds | View::Tags => None,
         }
     }
 
@@ -443,6 +507,7 @@ impl App {
                     FeedRow::Tag { .. } => None,
                 };
             }
+            View::Tags => return None,
             View::Entries { feed_id } => *feed_id,
             View::Dashboard
             | View::Starred
@@ -453,10 +518,18 @@ impl App {
         self.db.feed(id).ok().flatten()
     }
 
-    /// The tag header under the cursor in the feed list.
+    /// The tag header under the cursor in the feed list, or the tag under
+    /// the cursor on the Tags tab.
     fn selected_tag_row(&self) -> Option<&str> {
-        match (self.view(), self.rows.get(self.selected)) {
-            (View::Feeds, Some(FeedRow::Tag { name, .. })) => Some(name),
+        match self.view() {
+            View::Feeds => match self.rows.get(self.selected)? {
+                FeedRow::Tag { name, .. } => Some(name),
+                FeedRow::Feed(..) => None,
+            },
+            View::Tags => self
+                .tags
+                .get(self.selected)
+                .map(|t| t.summary.name.as_str()),
             _ => None,
         }
     }
@@ -642,6 +715,7 @@ impl App {
         for t in self.db.entry_tags(entry_id)? {
             match t.state {
                 TagState::Accepted => rows.push(PanelRow::Tag(t.tag, t.source)),
+                TagState::Auto => rows.push(PanelRow::Auto(t.tag, t.source)),
                 TagState::Suggested => rows.push(PanelRow::Suggested(t.tag, t.source)),
                 TagState::Rejected => {}
             }
@@ -655,8 +729,8 @@ impl App {
     }
 
     /// Keys in the tags panel (fixed, like the other popups): move with
-    /// j/k or arrows, y/Enter accept, n/d reject or remove, A accept all,
-    /// a add, Esc / q / t close.
+    /// j/k or arrows, y/Enter accept (or keep an automatic tag), n/d reject
+    /// or remove, A accept and keep all, a add, Esc / q / t close.
     fn tags_panel_key(&mut self, key: KeyEvent, entry_id: i64, selected: usize) -> Result<()> {
         let rows = self.panel_rows(entry_id)?;
         let mut selected = selected.min(rows.len().saturating_sub(1));
@@ -673,12 +747,14 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
             KeyCode::Char('y') | KeyCode::Enter => {
-                if let Some(PanelRow::Suggested(tag, _)) = row {
+                if let Some(PanelRow::Suggested(tag, _) | PanelRow::Auto(tag, _)) = row {
                     set(self, &tag.clone(), TagState::Accepted)?;
                 }
             }
             KeyCode::Char('n' | 'd' | 'x') | KeyCode::Delete | KeyCode::Backspace => match row {
-                Some(PanelRow::Suggested(tag, _) | PanelRow::Tag(tag, _)) => {
+                Some(
+                    PanelRow::Suggested(tag, _) | PanelRow::Auto(tag, _) | PanelRow::Tag(tag, _),
+                ) => {
                     set(self, &tag.clone(), TagState::Rejected)?;
                 }
                 Some(PanelRow::Feed(_)) => {
@@ -691,7 +767,7 @@ impl App {
             },
             KeyCode::Char('A') => {
                 for row in &rows {
-                    if let PanelRow::Suggested(tag, _) = row {
+                    if let PanelRow::Suggested(tag, _) | PanelRow::Auto(tag, _) = row {
                         self.db.set_entry_tag(
                             entry_id,
                             tag,
@@ -823,11 +899,34 @@ impl App {
             Action::NextTab => match self.stack[0] {
                 View::Dashboard => self.switch_root(View::Feeds)?,
                 View::Feeds => self.switch_root(View::Starred)?,
+                View::Starred => self.switch_root(View::Tags)?,
                 _ => self.switch_root(View::Dashboard)?,
             },
             Action::GoDashboard => self.switch_root(View::Dashboard)?,
             Action::GoFeeds => self.switch_root(View::Feeds)?,
             Action::GoStarred => self.switch_root(View::Starred)?,
+            Action::GoTags => self.switch_root(View::Tags)?,
+            Action::ToggleMute | Action::CycleSort if self.view() != &View::Tags => {}
+            Action::ToggleMute => {
+                if let Some(t) = self.tags.get(self.selected) {
+                    let (name, muted) = (t.summary.name.clone(), !t.muted);
+                    let n = self.db.set_tag_muted(&name, muted)?;
+                    self.status = Some(match (muted, n) {
+                        (false, _) => format!("unmuted {name}"),
+                        (true, 0) => format!("muted {name}: it will only be suggested"),
+                        (true, n) => format!(
+                            "muted {name}: it will only be suggested \
+                             ({n} automatic tags are suggestions again)"
+                        ),
+                    });
+                    self.reload()?;
+                }
+            }
+            Action::CycleSort => {
+                self.tag_sort = self.tag_sort.next();
+                self.status = Some(format!("tags sorted by {}", self.tag_sort.label()));
+                self.reload()?;
+            }
             Action::Add => {
                 self.mode = Mode::Form(FeedForm {
                     editing: None,
@@ -1003,6 +1102,16 @@ impl App {
 
     fn open(&mut self) -> Result<()> {
         match self.view() {
+            View::Tags => {
+                if let Some(t) = self.tags.get(self.selected) {
+                    let view = View::Tag {
+                        name: t.summary.name.clone(),
+                    };
+                    let cursor = self.selected_key();
+                    self.selected = 0;
+                    self.push_with_cursor(view, cursor)?;
+                }
+            }
             View::Feeds => {
                 let view = match self.rows.get(self.selected) {
                     Some(FeedRow::Tag { name, .. }) => View::Tag { name: name.clone() },
@@ -1077,6 +1186,11 @@ impl App {
                 FeedRow::Tag { unread, .. } => *unread > 0,
                 FeedRow::Feed(s, _) => s.unread > 0,
             }),
+            View::Tags => self
+                .tags
+                .iter()
+                .skip(after)
+                .position(|t| t.summary.unread > 0),
             _ => self.entries.iter().skip(after).position(|e| !e.read),
         }
         .map(|i| i + after)
@@ -1667,6 +1781,8 @@ mod tests {
         assert_eq!(app.entries[app.selected].id, starred_id);
 
         app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.view(), &View::Tags);
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
         assert_eq!(
             app.view(),
             &View::Dashboard,
@@ -2133,13 +2249,14 @@ mod tests {
         assert_eq!(app.start_refreshes()[0].id, gone.id);
     }
 
-    /// One feed whose first entry has suggestions "news" and "rust".
-    fn app_with_suggestions() -> (App, Feed, i64) {
+    /// One feed whose first entry got tags "news" and "rust" from `source`:
+    /// keywords (new words) stay suggestions, categories are applied.
+    fn app_with_suggestions_from(source: TagSource) -> (App, Feed, i64) {
         let (mut app, feed) = app_with_feed();
         let id = app.entries[0].id;
         let s = |tag: &str| crate::model::Suggestion {
             tag: tag.into(),
-            source: TagSource::Category,
+            source,
             accept: false,
         };
         app.db
@@ -2152,6 +2269,14 @@ mod tests {
         (app, feed, id)
     }
 
+    fn app_with_suggestions() -> (App, Feed, i64) {
+        app_with_suggestions_from(TagSource::Keyword)
+    }
+
+    fn app_with_auto_tags() -> (App, Feed, i64) {
+        app_with_suggestions_from(TagSource::Category)
+    }
+
     #[test]
     fn tags_panel_accept_reject_add() {
         let (mut app, _, id) = app_with_suggestions();
@@ -2161,7 +2286,7 @@ mod tests {
         let rows = app.panel_rows(id).unwrap();
         assert_eq!(
             rows[0],
-            PanelRow::Suggested("news".into(), TagSource::Category)
+            PanelRow::Suggested("news".into(), TagSource::Keyword)
         );
 
         app.handle_key(key('j'));
@@ -2197,6 +2322,29 @@ mod tests {
     }
 
     #[test]
+    fn auto_tags_apply_and_can_be_kept_or_removed() {
+        let (mut app, _, id) = app_with_auto_tags();
+        assert_eq!(app.entries[0].tags, vec!["news", "rust"], "applied");
+        assert!(app.entries[0].suggested.is_empty());
+        app.handle_key(key('t'));
+        assert_eq!(
+            app.panel_rows(id).unwrap(),
+            vec![
+                PanelRow::Auto("news".into(), TagSource::Category),
+                PanelRow::Auto("rust".into(), TagSource::Category),
+            ]
+        );
+        app.handle_key(key('y')); // keep news
+        app.handle_key(key('j'));
+        app.handle_key(key('n')); // remove rust
+        assert_eq!(
+            app.panel_rows(id).unwrap(),
+            vec![PanelRow::Tag("news".into(), TagSource::Category)]
+        );
+        assert_eq!(app.db.entry(id).unwrap().unwrap().tags, vec!["news"]);
+    }
+
+    #[test]
     fn accepted_entry_tags_show_up_as_tags() {
         let (mut app, _, id) = app_with_suggestions();
         app.handle_key(key('t'));
@@ -2207,23 +2355,29 @@ mod tests {
             vec!["news", "rust"]
         );
 
-        // A tag only used on entries gets its own row, and opens.
+        // Tags only used on entries are left out of the feed list...
         app.handle_key(key('2'));
+        assert!(
+            !app.rows.iter().any(|r| matches!(r, FeedRow::Tag { .. })),
+            "{:?}",
+            app.rows
+        );
+        // ...and listed on the Tags tab, where they open.
+        app.handle_key(key('4'));
         let tags: Vec<_> = app
-            .rows
+            .tags
             .iter()
-            .filter_map(|r| match r {
-                FeedRow::Tag { name, total, .. } => Some(format!("{name} {total}")),
-                FeedRow::Feed(..) => None,
-            })
+            .map(|t| format!("{} {}", t.summary.name, t.summary.total))
             .collect();
         assert_eq!(tags, vec!["news 1", "rust 1"]);
-        app.selected = app
-            .rows
-            .iter()
-            .position(|r| matches!(r, FeedRow::Tag { name, .. } if name == "rust"))
-            .unwrap();
+        app.selected = 1;
         app.handle_key(key('l'));
+        assert_eq!(
+            app.view(),
+            &View::Tag {
+                name: "rust".into()
+            }
+        );
         assert_eq!(
             app.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![id]
@@ -2234,6 +2388,67 @@ mod tests {
         app.handle_key(key('/'));
         type_str(&mut app, "rus");
         assert_eq!(app.entries.len(), 1);
+    }
+
+    #[test]
+    fn tags_tab_mutes_sorts_and_renames() {
+        let (mut app, feed, id) = app_with_auto_tags();
+        app.db.set_feed_tags(feed.id, &["Tech".into()]).unwrap();
+        app.handle_key(key('4'));
+        let names = |app: &App| -> Vec<String> {
+            app.tags.iter().map(|t| t.summary.name.clone()).collect()
+        };
+        assert_eq!(names(&app), vec!["news", "rust", "Tech"]);
+
+        // Sort by count: Tech covers every entry of the feed.
+        app.handle_key(key('S'));
+        assert_eq!(app.tag_sort, TagSort::Count);
+        assert_eq!(names(&app)[0], "Tech");
+        app.handle_key(key('S'));
+        app.handle_key(key('S'));
+        assert_eq!(app.tag_sort, TagSort::Name);
+
+        // Muting turns the automatic tag back into a suggestion.
+        app.selected = 0;
+        app.handle_key(key('i'));
+        assert!(app.tags[0].muted, "{:?}", app.tags[0]);
+        let e = app.db.entry(id).unwrap().unwrap();
+        assert_eq!(
+            (e.tags, e.suggested),
+            (vec!["rust".into()], vec!["news".into()])
+        );
+        assert_eq!(app.tags[0].summary.name, "news", "still listed");
+        app.handle_key(key('i'));
+        assert!(!app.tags[0].muted);
+        // Unmuting doesn't bring back what muting turned into suggestions,
+        // so news (now only a suggestion) leaves the list.
+        app.reload().unwrap();
+        assert_eq!(names(&app), vec!["rust", "Tech"]);
+
+        // Renaming works from here too, and the cursor follows.
+        app.selected = 0;
+        app.handle_key(key('e'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_str(&mut app, "zig");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(names(&app), vec!["Tech", "zig"]);
+        assert_eq!(app.selected, 1);
+
+        // Filter by name; N finds tags with unread entries.
+        app.handle_key(key('/'));
+        type_str(&mut app, "te");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(names(&app), vec!["Tech"]);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.selected = 0;
+        app.handle_key(key('N'));
+        assert_eq!(app.selected, 1, "zig has an unread entry");
+
+        // Mute and sort do nothing elsewhere.
+        app.handle_key(key('1'));
+        app.handle_key(key('i'));
+        app.handle_key(key('S'));
+        assert_eq!(app.tag_sort, TagSort::Name);
     }
 
     #[test]

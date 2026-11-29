@@ -756,11 +756,21 @@ mod tests {
             .into_iter()
             .find(|e| e.guid == "1")
             .unwrap();
-        assert_eq!(first.tags, vec!["rust"], "accept rule applies directly");
+        assert_eq!(first.tags, vec!["Programming", "rust"], "both applied");
+        assert!(first.suggested.is_empty());
+        let states: Vec<_> = db
+            .entry_tags(first.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.tag, t.state))
+            .collect();
         assert_eq!(
-            first.suggested,
-            vec!["Programming"],
-            "category is suggested"
+            states,
+            vec![
+                ("Programming".to_string(), crate::model::TagState::Auto),
+                ("rust".to_string(), crate::model::TagState::Accepted),
+            ],
+            "only the accept rule's tag counts as the user's"
         );
     }
 
@@ -839,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn learned_tags_are_suggested_for_similar_entries() {
+    fn learned_tags_are_applied_to_similar_entries() {
         let mut db = Db::open_in_memory().unwrap();
         let feed = db.add_feed("https://example.com/rss", "").unwrap();
         // A corpus of filler plus three entries the user tags "async".
@@ -885,11 +895,11 @@ mod tests {
         let entries = db.entries_for_feed(feed.id).unwrap();
         let get = |g: &str| entries.iter().find(|e| e.guid == g).unwrap();
         assert!(
-            get("n").suggested.contains(&"async".to_string()),
-            "{:?}",
+            get("n").tags.contains(&"async".to_string()),
+            "applied: {:?}",
             get("n")
         );
-        assert!(!get("g").suggested.contains(&"async".to_string()));
+        assert!(!get("g").tags.contains(&"async".to_string()));
         let source = db
             .entry_tags(get("n").id)
             .unwrap()
@@ -1032,7 +1042,7 @@ mod tests {
         };
         assert_eq!(store_page(&db, &job, result).unwrap(), 2);
         let e = db.entry(job.entry_id).unwrap().unwrap();
-        assert_eq!(e.suggested, vec!["Async", "Tokio"]);
+        assert_eq!(e.tags, vec!["Async", "Tokio"]);
         assert_eq!(
             db.entry_tags(e.id).unwrap()[0].source,
             crate::model::TagSource::Page

@@ -139,7 +139,7 @@ pub struct ThemeColors {
     pub highlight: Option<String>,
 }
 
-/// Automatic tag suggestions.
+/// Automatic entry tags.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tags {
@@ -180,7 +180,8 @@ pub struct TagRule {
     /// (the feed's URL), "category". Defaults to title and content.
     #[serde(default = "TagRule::default_fields", rename = "match")]
     pub fields: Vec<String>,
-    /// Apply the tag directly instead of suggesting it.
+    /// Apply the tag as accepted (as if the user added it) instead of
+    /// automatically.
     #[serde(default)]
     pub accept: bool,
 }

@@ -48,8 +48,8 @@ pub struct Entry {
     pub starred: bool,
     /// Done with: hidden from the dashboard. Archived entries are always read.
     pub archived: bool,
-    /// Tags on this entry itself (accepted), sorted. Its feed's tags are
-    /// separate.
+    /// Tags on this entry itself (accepted or applied automatically),
+    /// sorted. Its feed's tags are separate.
     pub tags: Vec<String>,
     /// Suggested tags waiting to be accepted or rejected, sorted.
     pub suggested: Vec<String>,
@@ -129,6 +129,10 @@ pub struct Suggestion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagState {
     Suggested,
+    /// Applied by dear without asking. Counts like an accepted tag, but
+    /// isn't used to learn from until the user keeps it.
+    Auto,
+    /// Added or kept by the user (or by an `accept` rule).
     Accepted,
     /// Rejected suggestions are kept so they are never suggested again.
     Rejected,
@@ -138,6 +142,7 @@ impl TagState {
     pub fn as_str(self) -> &'static str {
         match self {
             TagState::Suggested => "suggested",
+            TagState::Auto => "auto",
             TagState::Accepted => "accepted",
             TagState::Rejected => "rejected",
         }
@@ -146,6 +151,7 @@ impl TagState {
     pub fn from_db(s: &str) -> Self {
         match s {
             "accepted" => TagState::Accepted,
+            "auto" => TagState::Auto,
             "rejected" => TagState::Rejected,
             _ => TagState::Suggested,
         }
@@ -168,6 +174,46 @@ pub struct TagSummary {
     pub unread: i64,
     pub total: i64,
     pub collapsed: bool,
+}
+
+/// A tag as listed on the Tags tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagInfo {
+    pub summary: TagSummary,
+    /// Feeds with the tag.
+    pub feeds: i64,
+    /// Never applied automatically, only suggested.
+    pub muted: bool,
+    /// How the automatic tagging went over stored entries (see
+    /// [`AutoStats`]).
+    pub auto: AutoStats,
+    /// Newest entry with the tag (RFC 3339), for sorting by recent use.
+    pub latest: Option<String>,
+}
+
+/// How often dear put a tag on entries (applied it, or suggested it and the
+/// user decided) and how often the user removed or rejected it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoStats {
+    pub applied: i64,
+    pub removed: i64,
+}
+
+impl AutoStats {
+    /// Decisions needed before the removal rate counts.
+    pub const MIN_APPLIED: i64 = 5;
+
+    /// Whether the user removes this tag often enough (more than half the
+    /// time, over at least [`Self::MIN_APPLIED`]) that it should only be
+    /// suggested.
+    pub fn demoted(self) -> bool {
+        self.applied >= Self::MIN_APPLIED && self.removed * 2 > self.applied
+    }
+
+    /// Whether there are enough decisions to judge.
+    pub fn known(self) -> bool {
+        self.applied >= Self::MIN_APPLIED
+    }
 }
 
 /// Aggregate counts across all feeds.

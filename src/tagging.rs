@@ -1,9 +1,9 @@
 //! Tag suggestions: from the feed's own categories and from the user's
 //! `[[tags.rules]]`. Plugins can add more through `Plugin::suggest_tags`.
 //!
-//! Everything here is offline and deterministic. Suggestions are stored for
-//! the user to accept or reject; a rule with `accept = true` applies its tag
-//! directly.
+//! Everything here is offline and deterministic. The database decides which
+//! suggestions are applied automatically and which wait for the user (see
+//! `db::may_auto`); a rule with `accept = true` applies its tag as accepted.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

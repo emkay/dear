@@ -43,29 +43,34 @@ high_contrast = false
 [plugins]
 # Run in order. See `dear plugins` for the list.
 enabled = ["strip-tracking", "reading-time"]
-# "page-metadata" suggests tags from each new entry's article page (its
+# "page-metadata" tags entries from each new entry's article page (its
 # OpenGraph article:tag, JSON-LD keywords, meta keywords). Off by default: it
 # fetches one extra page per new entry (politely, one request per host).
 # enabled = ["strip-tracking", "reading-time", "page-metadata"]
 
 [tags]
-# Suggest each entry's own <category> values as tags (you accept or reject them
-# with `t`).
+# Tags are applied automatically; `t` on an entry keeps or removes them. Tags
+# you mostly remove, muted tags and keywords that aren't a tag yet are only
+# suggested.
+#
+# Tag entries with their own <category> values.
 categories = true
-# Suggest distinctive words from entries (frequent in the entry, rare across
-# your other entries; English stop words dropped). Starts once 20 entries are
+# Tag entries with distinctive words (frequent in the entry, rare across your
+# other entries; English stop words dropped). Words that aren't a tag yet are
+# only suggested. Starts once 20 entries are
 # stored; `dear retag` backfills older entries.
 keywords = true
 max_keywords = 3
-# Suggest tags you've used on similar entries: each tag learns a profile from
-# entries you accepted it on (and from its feeds, if it's on two or more), once
-# it has 3 examples.
+# Tag entries like similar ones you tagged: each tag learns a profile from
+# entries you gave it or kept it on (and from its feeds, if it's on two or
+# more), once it has 3 examples.
 learned = true
 max_learned = 2
 
-# Rules suggest a tag when a regex matches. `match` picks the fields: title,
+# Rules apply a tag when a regex matches. `match` picks the fields: title,
 # content (as plain text), link, author, feed (the feed's URL), category.
-# Defaults to title and content. `accept = true` applies the tag directly.
+# Defaults to title and content. `accept = true` applies the tag as if you had
+# added it yourself (it's learned from, and never demoted).
 # Run `dear retag` after changing rules to apply them to stored entries.
 # [[tags.rules]]
 # tag = "rust"

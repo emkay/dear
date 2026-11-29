@@ -41,6 +41,7 @@ pub enum Action {
     GoDashboard,
     GoFeeds,
     GoStarred,
+    GoTags,
     Add,
     Edit,
     Delete,
@@ -56,6 +57,10 @@ pub enum Action {
     /// Collapse / expand the tag under the cursor, or every tag.
     ToggleFold,
     ToggleFoldAll,
+    /// On the Tags tab: mute / unmute the tag (never apply it
+    /// automatically), and change the sort order.
+    ToggleMute,
+    CycleSort,
     MarkAllRead,
     OpenLink,
     Filter,
@@ -65,7 +70,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order shown in documentation.
-    pub const ALL: [Action; 33] = [
+    pub const ALL: [Action; 36] = [
         Action::Up,
         Action::Down,
         Action::Top,
@@ -82,6 +87,7 @@ impl Action {
         Action::GoDashboard,
         Action::GoFeeds,
         Action::GoStarred,
+        Action::GoTags,
         Action::Add,
         Action::Edit,
         Action::Delete,
@@ -94,6 +100,8 @@ impl Action {
         Action::ArchiveAll,
         Action::ToggleFold,
         Action::ToggleFoldAll,
+        Action::ToggleMute,
+        Action::CycleSort,
         Action::MarkAllRead,
         Action::OpenLink,
         Action::Filter,
@@ -121,6 +129,7 @@ impl Action {
             GoDashboard => ("go-dashboard", &["1"]),
             GoFeeds => ("go-feeds", &["2"]),
             GoStarred => ("go-starred", &["3"]),
+            GoTags => ("go-tags", &["4"]),
             Add => ("add", &["a"]),
             Edit => ("edit", &["e"]),
             Delete => ("delete", &["d"]),
@@ -133,6 +142,8 @@ impl Action {
             ArchiveAll => ("archive-all", &["X"]),
             ToggleFold => ("toggle-fold", &["z"]),
             ToggleFoldAll => ("toggle-fold-all", &["Z"]),
+            ToggleMute => ("toggle-mute", &["i"]),
+            CycleSort => ("sort", &["S"]),
             MarkAllRead => ("mark-all-read", &["M"]),
             OpenLink => ("open-link", &["o"]),
             Filter => ("filter", &["/"]),

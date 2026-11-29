@@ -25,14 +25,15 @@ cargo run -- export [file.opml]            # OPML to a file, or stdout
 | `J`/`K`, `n`/`p`        | next / previous entry         |
 | `N`                     | next unread entry (or feed)   |
 | `h`, `←`, `Esc`         | back                          |
-| `Tab`, `1`, `2`, `3`    | dashboard / feeds / starred   |
+| `Tab`, `1`–`4`          | dashboard / feeds / starred / tags |
 | `a` / `e` / `d`         | add / edit / delete feed      |
 | `e` on a tag            | rename tag (empty removes)    |
 | `z` / `Z`               | collapse / expand tag / all   |
+| `i` / `S` (Tags tab)    | mute tag / change sort        |
 | `r` / `R`               | refresh feed / all feeds      |
 | `m` / `M`               | toggle read / mark feed read  |
 | `f`                     | star / unstar entry           |
-| `t`                     | entry tags and suggestions    |
+| `t`                     | entry tags (keep, remove, add) |
 | `x` / `X`               | archive entry / all in list   |
 | `o`                     | open link in browser          |
 | `/`                     | filter the current list       |
@@ -144,31 +145,51 @@ A feed can have any number of tags, set in the Tags field (comma-separated)
 when adding or editing a feed, or with `dear add --tag NAME` (repeatable).
 Tag names ignore case and a leading `#`.
 
-The Feeds tab lists untagged feeds first, then each tag as a row with its
-feeds under it; a feed with several tags appears under each. Open a tag to
+The Feeds tab lists untagged feeds first, then each feed tag as a row with
+its feeds under it; a feed with several tags appears under each. Open a tag to
 read all its feeds together; `r` / `M` on a tag refresh / mark read all of
 them, and `e` renames it (an empty name removes it; renaming onto another tag
 merges them). `z` collapses or expands a tag (also from one of its feeds) and
 `Z` does all of them; collapsed tags are remembered. `/` matches tag names too.
 
-Entries can have tags of their own too. dear suggests some: the entry's own
+The Tags tab (`4`) lists every tag: those on feeds, those on entries, and
+muted ones, with unread / total counts, how many feeds have it, and how often
+you removed it after dear applied it ("removed 2/9"). Open, rename, `M` and `/`
+work as on the Feeds tab; `S` sorts by name, count or most recent entry, and
+`i` mutes a tag (see below).
+
+Entries get tags of their own, applied automatically: the entry's own
 `<category>` values (`[tags] categories`, on by default), your
-`[[tags.rules]]` (see `config.example.toml`), and keywords (`[tags] keywords`,
-on by default): words frequent in an entry but rare across your stored
-entries, with common English words and words from the feed's title left out
-(up to `max_keywords`, default 3; they start once 20 entries are stored).
+`[[tags.rules]]` (see `config.example.toml`), the `page-metadata` plugin, and
+keywords (`[tags] keywords`, on by default): words frequent in an entry but
+rare across your stored entries, with common English words and words from the
+feed's title left out (up to `max_keywords`, default 3; they start once 20
+entries are stored).
 dear also learns from your tagging (`[tags] learned`, on by default): each tag
-gets a profile from the entries you accepted it on (and from its feeds, if it's
-on at least two), and new entries similar to a profile get that tag suggested
+gets a profile from the entries you gave it or kept it on (and from its feeds,
+if it's on at least two), and new entries similar to a profile get that tag
 (up to `max_learned`, default 2). A tag needs 3 examples first; the more you
-tag, the better it gets. Suggestions show as `~N` in lists
-and under the title in the reader; `t` opens the tags panel, where `y` accepts,
-`n` rejects (or removes an accepted tag), `A` accepts all and `a` adds a tag.
-Rejected suggestions are remembered and never come back. Accepted entry tags
-count as tags everywhere: they get a row on the Feeds tab, open like any tag,
-and match `/`. Rules with `accept = true` apply their tag directly; run
-`dear retag` after editing rules or to give older entries keyword and learned
-suggestions. Everything here is offline.
+tag, the better it gets. Automatic tags are only learned from once you keep
+them, so dear's guesses don't teach it more of the same.
+
+Not everything is applied, some tags are only suggested (`~N` in lists, and
+under the title in the reader):
+
+- keywords that aren't already a tag (on a feed or an entry), so new words
+  don't each become a tag;
+- tags you mostly remove: once dear applied a tag at least 5 times and you
+  removed it more than half of those, it's only suggested (judged per feed
+  when that feed has 5 or more, else over all feeds). Accepting suggestions
+  brings it back;
+- muted tags (`i` on the Tags tab). Muting also turns the tag's automatic
+  uses back into suggestions.
+
+`t` opens the tags panel: `✓` tags are yours, `+` automatic, `?` suggested.
+`y` keeps an automatic tag or accepts a suggestion, `n` removes or rejects,
+`A` does `y` for all and `a` adds a tag. Removed and rejected tags are
+remembered and never come back. Rules with `accept = true` apply their tag as
+if you had added it; run `dear retag` after editing rules or to give older
+entries keyword and learned tags. Everything here is offline.
 
 OPML import turns folders into tags (a feed nested in several folders gets
 each of them) and reads the `category` attribute; export nests each feed under
