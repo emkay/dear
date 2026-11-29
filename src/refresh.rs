@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use crate::db::Db;
-use crate::feed::{self, Fetcher, PagePolicy, ParsedFeed, Request, Response, Status};
+use crate::feed::{self, Fetcher, ParsedFeed, Request, Response, Status};
 use crate::keywords;
 use crate::model::{Feed, Suggestion};
 use crate::plugin::Registry;
@@ -36,9 +36,9 @@ const MAX_PAGE_BACKOFF: Duration = Duration::from_secs(24 * 3600);
 pub struct PageJob {
     pub entry_id: i64,
     pub url: String,
-    /// The page is on the feed's own host, so it may be a private address
-    /// (a self-hosted feed); other pages must be on the public internet.
-    pub allow_private: bool,
+    /// The feed linking to it, which decides whether the page may be on a
+    /// private address (see `feed::Request`).
+    pub feed_url: String,
 }
 
 enum Kind {
@@ -298,13 +298,12 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
     }
 }
 
-/// Fetch an article page (see `feed::PagePolicy`) and let plugins read it.
+/// Fetch an article page (see `feed::Request::page_of`) and let plugins
+/// read it.
 fn page_tags(fetcher: &dyn Fetcher, plugins: &Registry, job: &PageJob) -> Result<Vec<Suggestion>> {
     let request = Request {
         url: &job.url,
-        page: Some(PagePolicy {
-            allow_private: job.allow_private,
-        }),
+        page_of: Some(&job.feed_url),
         ..Request::default()
     };
     let html = match fetcher.fetch(&request)?.status {
@@ -323,7 +322,7 @@ fn fetch(fetcher: &dyn Fetcher, feed: &Feed) -> FetchResult {
         url: &feed.url,
         etag: feed.etag.as_deref(),
         last_modified: feed.last_modified.as_deref(),
-        page: None,
+        page_of: None,
     };
     fetcher.fetch(&request)?.try_map(|bytes, url| {
         let mut parsed = feed::parse(&bytes, url)?;
@@ -448,6 +447,7 @@ pub fn store(
             let mut entries = body.entries;
             plugins.entries_fetched(feed, &mut entries);
             let new_entries = db.insert_new_entries(feed.id, &entries)?;
+            let is_new: std::collections::HashSet<usize> = new_entries.iter().copied().collect();
             let new = new_entries.len();
             // New entries join the keyword statistics before scoring, so a
             // word shared by two new entries counts as shared.
@@ -475,7 +475,7 @@ pub fn store(
                 let subject = Subject::new(feed, e);
                 let mut s = tagger.suggest(&subject);
                 plugins.suggest_tags(feed, e, &mut s);
-                if uses_terms && new_entries.contains(&i) {
+                if uses_terms && is_new.contains(&i) {
                     let df = db.term_dfs(e.terms.iter().map(|(t, _)| t.as_str()))?;
                     let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
                     s.extend(tagger.keyword_suggestions(
@@ -500,7 +500,6 @@ pub fn store(
             // backlog on its first fetch (an OPML import would otherwise
             // mean thousands of requests), and at most MAX_PAGES at a time.
             if plugins.wants_pages() && current.last_fetched.is_some() {
-                let feed_host = host(&feed.url);
                 for &i in &new_entries {
                     let e = &entries[i];
                     if pages.len() == MAX_PAGES {
@@ -512,7 +511,7 @@ pub fn store(
                         pages.push(PageJob {
                             entry_id,
                             url: link.clone(),
-                            allow_private: host(link) == feed_host,
+                            feed_url: feed.url.clone(),
                         });
                     }
                 }
@@ -981,7 +980,7 @@ mod tests {
         let fetcher = {
             let items = Arc::clone(&items);
             Arc::new(FnFetcher(move |r: &Request<'_>| {
-                let body = match r.page {
+                let body = match r.page_of {
                     Some(_) => page.to_string(),
                     None => format!(
                         "<rss version=\"2.0\"><channel><title>t</title>{}</channel></rss>",
@@ -1028,13 +1027,13 @@ mod tests {
         let pages: Vec<_> = r
             .pages
             .iter()
-            .map(|p| (p.url.as_str(), p.allow_private))
+            .map(|p| (p.url.as_str(), p.feed_url.as_str()))
             .collect();
         assert_eq!(
             pages,
             vec![
-                ("https://example.com/a", false),
-                ("https://example.org/d", true)
+                ("https://example.com/a", "https://example.org/rss"),
+                ("https://example.org/d", "https://example.org/rss")
             ]
         );
         assert!(
@@ -1075,7 +1074,7 @@ mod tests {
         let gone = PageJob {
             entry_id: 9999,
             url: "https://x".into(),
-            allow_private: false,
+            feed_url: "https://x/rss".into(),
         };
         assert_eq!(
             store_page(&db, &Tagger::default(), &gone, Ok(Vec::new())).unwrap(),
@@ -1130,7 +1129,7 @@ mod tests {
         let job = |u: &str| PageJob {
             entry_id: 1,
             url: u.into(),
-            allow_private: false,
+            feed_url: String::new(),
         };
         for i in 0..5 {
             refresher.spawn_page(job(&format!("https://slow.example/{i}")));
@@ -1167,7 +1166,7 @@ mod tests {
             kind: Kind::Page(PageJob {
                 entry_id: 1,
                 url: u.into(),
-                allow_private: false,
+                feed_url: String::new(),
             }),
         };
         let feed = |u: &str| Job {

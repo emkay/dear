@@ -16,24 +16,22 @@ pub struct ParsedFeed {
 
 /// What to fetch, with the validators from the last successful fetch so the
 /// server can answer "not modified".
+///
+/// Feeds and pages come from untrusted places (feeds link to pages, servers
+/// redirect, OPML files list feeds), so requests only go to the public
+/// internet: a public feed can't make dear send requests into the user's
+/// network. A feed whose own URL is local (see [`is_local_url`]) may use
+/// private addresses, and so may article pages on that feed's host.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Request<'a> {
     pub url: &'a str,
     pub etag: Option<&'a str>,
     pub last_modified: Option<&'a str>,
-    /// Set for an article page rather than a feed (see [`PagePolicy`]).
-    pub page: Option<PagePolicy>,
-}
-
-/// How an article page (a URL from an untrusted feed) is fetched: with an
-/// HTML `Accept`, only redirects within its own host, at most [`PAGE_MAX`]
-/// bytes (the rest is ignored), and never to a private, loopback or
-/// link-local address unless `allow_private` (the feed itself lives on that
-/// host). Otherwise a feed could make dear send requests into the user's
-/// network.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PagePolicy {
-    pub allow_private: bool,
+    /// Set for an article page rather than a feed: the URL of the feed
+    /// linking to it. Pages are fetched with an HTML `Accept`, only follow
+    /// redirects within their own host, and only the first [`PAGE_MAX`]
+    /// bytes are read.
+    pub page_of: Option<&'a str>,
 }
 
 /// How much of an article page is read; metadata lives in `<head>`.
@@ -135,13 +133,19 @@ const MAX_REDIRECTS: usize = 10;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub struct HttpFetcher {
+    /// For local feeds (and their pages): any address.
     agent: ureq::Agent,
-    /// Same, but refuses to connect to non-public addresses (for pages).
+    /// For everything else: refuses to connect to non-public addresses.
     public_agent: ureq::Agent,
+    /// The proxy from the environment, if any (both agents use it).
+    proxy: Option<ureq::Proxy>,
+    /// `general.private_hosts`, lowercased.
+    private_hosts: Vec<String>,
 }
 
 impl HttpFetcher {
-    pub fn new(timeout: Duration) -> Self {
+    pub fn new(timeout: Duration, private_hosts: &[String]) -> Self {
+        let proxy = ureq::Proxy::try_from_env();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .user_agent(user_agent())
@@ -150,26 +154,102 @@ impl HttpFetcher {
             // 410, 429 and whether a redirect was permanent.
             .http_status_as_error(false)
             .max_redirects(0)
+            .proxy(proxy.clone())
             .build();
         let public_agent = ureq::Agent::with_parts(
             config.clone(),
             ureq::unversioned::transport::DefaultConnector::default(),
-            PublicOnly(ureq::unversioned::resolver::DefaultResolver::default()),
+            PublicOnly {
+                inner: ureq::unversioned::resolver::DefaultResolver::default(),
+                proxy_host: proxy.as_ref().map(|p| p.host().to_ascii_lowercase()),
+            },
         );
         Self {
             agent: config.into(),
             public_agent,
+            proxy,
+            private_hosts: private_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect(),
         }
+    }
+
+    /// Whether `url` is a feed the user runs locally (see [`is_local_url`]).
+    fn is_local(&self, url: &url::Url) -> bool {
+        is_local_url(url)
+            || url
+                .host_str()
+                .is_some_and(|h| self.private_hosts.contains(&h.to_ascii_lowercase()))
+    }
+
+    /// Whether a request may use private addresses: a local feed, or a page
+    /// on the host of a local feed.
+    fn may_be_private(&self, request: &Request<'_>, url: &url::Url) -> bool {
+        match request.page_of.map(url::Url::parse) {
+            None => self.is_local(url),
+            Some(Ok(feed)) => feed.host_str() == url.host_str() && self.is_local(&feed),
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Behind a proxy the resolver only sees the proxy's address, so check
+    /// the target's addresses here. (The proxy resolves them again, so this
+    /// can't stop DNS rebinding; going direct can.)
+    fn check_via_proxy(&self, url: &url::Url) -> Result<()> {
+        let Some(proxy) = &self.proxy else {
+            return Ok(());
+        };
+        let uri: ureq::http::Uri = url.as_str().parse().context("bad URL")?;
+        if proxy.is_no_proxy(&uri) {
+            return Ok(()); // direct: the resolver checks it
+        }
+        use std::net::ToSocketAddrs;
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolving {host}"))?
+            .collect();
+        if addrs.is_empty() || !addrs.iter().all(|a| is_public(a.ip())) {
+            bail!("refusing to connect to a private address for {url}");
+        }
+        Ok(())
+    }
+}
+
+/// Whether a feed URL is obviously one the user runs on their own network:
+/// a private, loopback or link-local IP, `localhost`, a name without dots
+/// (`http://nas/`), or under `.local`, `.lan`, `.home.arpa`, `.internal` or
+/// `.localhost`. Such names can't be someone else's public DNS.
+pub fn is_local_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !is_public(ip.into()),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost"
+                || !d.contains('.')
+                || [".local", ".lan", ".home.arpa", ".internal", ".localhost"]
+                    .iter()
+                    .any(|suffix| d.ends_with(suffix))
+        }
+        None => false,
     }
 }
 
 /// A resolver that drops non-public addresses, so the connection can only go
 /// to the public internet. Checking resolved addresses (not the URL) also
 /// covers hostnames pointing at private IPs and DNS rebinding, since ureq
-/// connects only to what the resolver returns. (ureq's resolver API is
-/// "unversioned"; Cargo.lock pins the version.)
+/// connects only to what the resolver returns. The proxy's own address (it
+/// is usually local) is let through; targets behind it are checked by
+/// `HttpFetcher::check_via_proxy`. (ureq's resolver API is "unversioned";
+/// Cargo.lock pins the version.)
 #[derive(Debug)]
-struct PublicOnly(ureq::unversioned::resolver::DefaultResolver);
+struct PublicOnly {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    proxy_host: Option<String>,
+}
 
 impl ureq::unversioned::resolver::Resolver for PublicOnly {
     fn resolve(
@@ -178,7 +258,10 @@ impl ureq::unversioned::resolver::Resolver for PublicOnly {
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let all = self.0.resolve(uri, config, timeout)?;
+        let all = self.inner.resolve(uri, config, timeout)?;
+        if self.proxy_host.is_some() && uri.host().map(str::to_ascii_lowercase) == self.proxy_host {
+            return Ok(all);
+        }
         let mut public = self.empty();
         for addr in all.iter().filter(|a| is_public(a.ip())) {
             public.push(*addr);
@@ -212,16 +295,36 @@ pub fn is_public(ip: std::net::IpAddr) -> bool {
                 || a >= 240) // reserved
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                is_public(IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                )))
+            };
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d) carry
+            // an IPv4 address at the end; 6to4 (2002:aabb:ccdd::) after 2002.
+            if seg[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified()
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+            {
+                return embedded(seg[6], seg[7]);
+            }
+            if seg[0] == 0x2002 {
+                return embedded(seg[1], seg[2]);
+            }
+            let first = seg[0];
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00 // unique local
                 || (first & 0xffc0) == 0xfe80 // link-local
-                || first == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
+                || (first & 0xffc0) == 0xfec0 // site-local (deprecated)
+                || first == 0x2001 && seg[1] == 0x0db8) // documentation
         }
     }
 }
@@ -243,15 +346,28 @@ fn retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Durati
 
 impl Fetcher for HttpFetcher {
     fn fetch(&self, request: &Request<'_>) -> Result<Response<Vec<u8>>> {
-        let mut url = url::Url::parse(request.url)
+        let url = url::Url::parse(request.url)
             .with_context(|| format!("invalid feed URL {:?}", request.url))?;
+        let private = self.may_be_private(request, &url);
+        self.fetch_as(request, url, private)
+    }
+}
+
+impl HttpFetcher {
+    /// `fetch`, allowing private addresses or not.
+    fn fetch_as(
+        &self,
+        request: &Request<'_>,
+        mut url: url::Url,
+        private: bool,
+    ) -> Result<Response<Vec<u8>>> {
         let home = url.host_str().map(str::to_ascii_lowercase);
-        let agent = match request.page {
-            Some(PagePolicy {
-                allow_private: false,
-            }) => &self.public_agent,
-            _ => &self.agent,
+        let agent = if private {
+            &self.agent
+        } else {
+            &self.public_agent
         };
+        let page = request.page_of.is_some();
         let mut permanent = true;
         for hop in 0..=MAX_REDIRECTS {
             if !matches!(url.scheme(), "http" | "https") {
@@ -259,11 +375,20 @@ impl Fetcher for HttpFetcher {
             }
             // A page may not redirect to another host: the per-host limits
             // apply to the host we queued it under.
-            if request.page.is_some() && url.host_str().map(str::to_ascii_lowercase) != home {
+            if page && url.host_str().map(str::to_ascii_lowercase) != home {
                 bail!("not following a page redirect to another host ({url})");
             }
+            if !private {
+                // The resolver refuses private addresses anyway; refusing
+                // local names too keeps a public feed from being moved onto
+                // one (where it would then count as local).
+                if is_local_url(&url) {
+                    bail!("refusing to fetch {url}: a local address, reached from a public one");
+                }
+                self.check_via_proxy(&url)?;
+            }
             let mut req = agent.get(url.as_str());
-            if request.page.is_some() {
+            if page {
                 req = req.header("Accept", PAGE_ACCEPT);
             }
             // Validators belong to the stored URL, so only send them there.
@@ -287,7 +412,7 @@ impl Fetcher for HttpFetcher {
                 200..=299 => Status::Ok {
                     etag: header("etag"),
                     last_modified: header("last-modified"),
-                    body: if request.page.is_some() {
+                    body: if page {
                         // Only the start of a page matters; ignore the rest.
                         let mut body = Vec::new();
                         resp.body_mut()
@@ -396,6 +521,10 @@ fn categories(cats: &[feed_rs::model::Category]) -> Vec<String> {
 
 /// Categories kept per entry.
 pub const MAX_CATEGORIES: usize = 20;
+/// Entries kept per feed fetch: feeds list their newest first, and a huge
+/// one (a backlog, or made to be huge) would otherwise mean a long stall
+/// storing and tagging it.
+pub const MAX_ENTRIES: usize = 1000;
 
 pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
     // feed-rs rejects the whole feed if the base isn't an absolute URL.
@@ -408,6 +537,7 @@ pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
     let entries = feed
         .entries
         .into_iter()
+        .take(MAX_ENTRIES)
         .map(|e| {
             let link = e.links.first().map(|l| clean_line(&l.href));
             let content = e
@@ -603,7 +733,7 @@ mod tests {
     #[test]
     fn http_fetcher_statuses_and_headers() {
         let (base, seen) = serve(routes);
-        let fetcher = HttpFetcher::new(Duration::from_secs(5));
+        let fetcher = HttpFetcher::new(Duration::from_secs(5), &[]);
         let get = |path: &str, etag: Option<&str>| {
             let url = format!("{base}{path}");
             fetcher.fetch(&Request {
@@ -637,25 +767,42 @@ mod tests {
             Status::NotModified
         );
 
-        // Article pages: HTML Accept, private addresses refused unless
-        // allowed, and no redirects to another host.
-        let page = |path: &str, allow_private| {
+        // Article pages: HTML Accept; private addresses only for pages of a
+        // local feed on the same host (the test server is on 127.0.0.1, a
+        // local feed); no redirects to another host.
+        let local_feed = format!("{base}/feed");
+        let page = |path: &str, feed: &str| {
             let url = format!("{base}{path}");
             fetcher.fetch(&Request {
                 url: &url,
-                page: Some(PagePolicy { allow_private }),
+                page_of: Some(feed),
                 ..Request::default()
             })
         };
-        page("/feed", true).unwrap();
+        page("/feed", &local_feed).unwrap();
         let last = seen.lock().unwrap().last().unwrap().to_ascii_lowercase();
         assert!(last.contains("accept: text/html"), "{last}");
         assert!(!last.contains("application/rss+xml"), "{last}");
         let before = seen.lock().unwrap().len();
-        let err = format!("{:#}", page("/feed", false).unwrap_err());
+        let err = format!(
+            "{:#}",
+            page("/feed", "https://example.com/rss").unwrap_err()
+        );
+        assert!(err.contains("local address"), "a public feed's page: {err}");
+        let err = format!("{:#}", page("/feed", "http://localhost:1/rss").unwrap_err());
+        assert!(err.contains("local address"), "another host's page: {err}");
+        assert_eq!(seen.lock().unwrap().len(), before, "no request was sent");
+        // The resolver refuses private addresses by itself too (a public
+        // name resolving to one, or a rebinding attack).
+        let err = fetcher
+            .public_agent
+            .get(&local_feed)
+            .call()
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("private address"), "{err}");
         assert_eq!(seen.lock().unwrap().len(), before, "no request was sent");
-        let err = format!("{:#}", page("/elsewhere", true).unwrap_err());
+        let err = format!("{:#}", page("/elsewhere", &local_feed).unwrap_err());
         assert!(err.contains("another host"), "{err}");
 
         let moved = get("/moved", None).unwrap();
@@ -686,10 +833,99 @@ mod tests {
     }
 
     #[test]
+    fn local_feeds() {
+        let local = |u: &str| is_local_url(&url::Url::parse(u).unwrap());
+        for yes in [
+            "http://127.0.0.1:8080/rss",
+            "http://192.168.1.5/rss",
+            "http://[::1]/rss",
+            "http://[fd00::1]/rss",
+            "http://localhost/rss",
+            "http://app.localhost/rss",
+            "http://nas/rss",
+            "http://nas.local/rss",
+            "http://bridge.lan/rss",
+            "http://rss.home.arpa/rss",
+            "http://feeds.corp.internal/rss",
+            "http://NAS.LOCAL./rss",
+        ] {
+            assert!(local(yes), "{yes}");
+        }
+        for no in [
+            "https://example.com/rss",
+            "http://93.184.216.34/rss",
+            "http://local.example.com/rss",
+            "http://lan.example/rss",
+        ] {
+            assert!(!local(no), "{no}");
+        }
+
+        let fetcher = HttpFetcher::new(Duration::from_secs(1), &["RSS.Example.com".into()]);
+        let url = |u: &str| url::Url::parse(u).unwrap();
+        let req = |page_of| Request {
+            url: "",
+            page_of,
+            ..Request::default()
+        };
+        let may = |r: Request<'_>, u: &str| fetcher.may_be_private(&r, &url(u));
+        assert!(
+            may(req(None), "https://rss.example.com/feed"),
+            "listed in private_hosts"
+        );
+        assert!(!may(req(None), "https://example.com/feed"));
+        assert!(may(
+            req(Some("http://nas.local/rss")),
+            "http://nas.local/post"
+        ));
+        assert!(
+            !may(req(Some("http://nas.local/rss")), "http://other.local/post"),
+            "a local feed's page on another host"
+        );
+        assert!(!may(
+            req(Some("https://example.com/rss")),
+            "https://example.com/post"
+        ));
+        assert!(!may(req(Some("not a url")), "http://nas.local/post"));
+    }
+
+    #[test]
+    fn proxied_targets_are_checked_before_connecting() {
+        let mut fetcher = HttpFetcher::new(Duration::from_secs(1), &[]);
+        fetcher.proxy = Some(ureq::Proxy::new("http://127.0.0.1:9").unwrap());
+        let check = |f: &HttpFetcher, u: &str| f.check_via_proxy(&url::Url::parse(u).unwrap());
+        assert!(check(&fetcher, "http://93.184.216.34/").is_ok());
+        let err = format!("{:#}", check(&fetcher, "http://127.0.0.1:1/").unwrap_err());
+        assert!(err.contains("private address"), "{err}");
+        assert!(check(&fetcher, "http://[::1]/").is_err());
+        fetcher.proxy = None;
+        assert!(
+            check(&fetcher, "http://127.0.0.1:1/").is_ok(),
+            "no proxy: the resolver checks"
+        );
+    }
+
+    #[test]
+    fn huge_feeds_are_cut() {
+        let items: String = (0..MAX_ENTRIES + 5)
+            .map(|i| format!("<item><guid>{i}</guid><title>t</title></item>"))
+            .collect();
+        let rss = format!("<rss version=\"2.0\"><channel><title>t</title>{items}</channel></rss>");
+        let parsed = parse(rss.as_bytes(), "https://example.com/rss").unwrap();
+        assert_eq!(parsed.entries.len(), MAX_ENTRIES);
+        assert_eq!(parsed.entries[0].guid, "0", "the first (newest) are kept");
+    }
+
+    #[test]
     fn public_addresses() {
         use std::net::IpAddr;
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for public in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
+        for public in [
+            "93.184.216.34",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::5db8:d822", // NAT64 of 93.184.216.34
+            "2002:5db8:d822::1",  // 6to4 of 93.184.216.34
+        ] {
             assert!(is_public(ip(public)), "{public}");
         }
         for private in [
@@ -708,6 +944,10 @@ mod tests {
             "fe80::1",
             "::ffff:192.168.1.1",
             "2001:db8::1",
+            "::127.0.0.1",        // IPv4-compatible
+            "64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254
+            "2002:c0a8:0101::1",  // 6to4 of 192.168.1.1
+            "fec0::1",            // site-local
         ] {
             assert!(!is_public(ip(private)), "{private}");
         }

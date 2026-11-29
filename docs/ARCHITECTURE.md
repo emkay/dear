@@ -99,15 +99,33 @@ dear tries to be a polite client:
 
 Auto-refresh results stay out of the status line unless something happened.
 
+### Untrusted URLs
+
+Feeds, their redirects, imported OPML files and the article pages feeds link
+to all come from outside, so by default requests only reach the public
+internet. A resolver drops non-public addresses (loopback, private,
+link-local, CGNAT, multicast, reserved, and IPv6 forms embedding them:
+mapped, compatible, NAT64, 6to4), and ureq connects only to what it
+returns, which also defeats DNS rebinding. A public feed can't redirect to a
+local name either, so it can't be moved onto one.
+
+A feed whose own URL is obviously local (a private IP, `localhost`, a name
+without dots, or `.local` / `.lan` / `.home.arpa` / `.internal`), or whose
+host is in `general.private_hosts`, may use private addresses, and so may
+article pages on that same host.
+
+Behind a proxy from the environment (`HTTP_PROXY` etc.), ureq only resolves
+the proxy, so the proxy's own address is let through and the target's
+addresses are checked before the request (the proxy resolves them again, so
+rebinding isn't covered there). Feeds are cut to their first 1,000 entries.
+
 ### Article pages
 
-The `page-metadata` plugin asks for each new entry's article page. Links
-come from untrusted feeds, so pages go through the same pool (feeds first,
-one request per host); at most 20 per feed refresh and none on a feed's
-first fetch (its backlog); only the first 2 MB is read; redirects must stay
-on the page's host; a host answering `429` / `503` gets no more page
-requests for a while; and private, loopback and link-local addresses are
-refused (checked on the resolved IP) unless the feed itself is on that host.
+The `page-metadata` plugin asks for each new entry's article page. Pages go
+through the same pool (feeds first, one request per host); at most 20 per
+feed refresh and none on a feed's first fetch (its backlog); only the first
+2 MB is read; redirects must stay on the page's host; and a host answering
+`429` / `503` gets no more page requests for a while.
 
 ## Search
 

@@ -16,6 +16,13 @@ max_fetches_per_host = 1
 # dashboard (inbox) are never touched, and deleted entries never come back.
 # 0 = keep all.
 delete_read_after_days = 90
+# Feeds only reach the public internet, so a feed (or a redirect, or an
+# imported OPML file) can't make dear send requests into your network. Feeds
+# on an obviously local URL are exempt: private IPs, localhost, names without
+# a dot ("http://nas/"), and .local, .lan, .home.arpa and .internal names.
+# List other hosts whose feeds are on your network (e.g. a self-hosted
+# bridge on your own domain that resolves to a LAN address).
+# private_hosts = ["rss.example.com"]
 
 [ui]
 date_format = "%Y-%m-%d %H:%M"

@@ -44,6 +44,9 @@ pub struct General {
     /// and anything still on the dashboard are never deleted, and deleted
     /// ones are not re-added by later refreshes. `0` keeps everything.
     pub delete_read_after_days: u64,
+    /// Hosts whose feeds may be on a private (LAN) address, beyond the
+    /// obviously local ones (see `feed::is_local_url`).
+    pub private_hosts: Vec<String>,
 }
 
 impl General {
@@ -74,6 +77,7 @@ impl Default for General {
             max_concurrent_fetches: 4,
             max_fetches_per_host: 1,
             delete_read_after_days: 0,
+            private_hosts: Vec::new(),
         }
     }
 }

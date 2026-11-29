@@ -236,9 +236,10 @@ fn real_main() -> Result<()> {
     let db_path = config.database_path()?;
     let mut db = Db::open(&db_path)?;
     let tagger = Tagger::new(&config.tags)?;
-    let fetcher: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(Duration::from_secs(
-        config.general.timeout_secs,
-    )));
+    let fetcher: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(
+        Duration::from_secs(config.general.timeout_secs),
+        &config.general.private_hosts,
+    ));
 
     match cli.command {
         None => {
