@@ -260,6 +260,16 @@ fn matches(query: &str, fields: &[&str]) -> bool {
     fields.iter().any(|f| f.to_lowercase().contains(query))
 }
 
+/// What `App::load` read for the current view (see `App::loaded`).
+#[derive(Default)]
+struct Loaded {
+    entries: Vec<Entry>,
+    feeds: Vec<FeedSummary>,
+    tags: Vec<TagInfo>,
+    /// For the feed list's tag rows.
+    tag_summaries: Vec<TagSummary>,
+}
+
 /// The entry open in the reader, with its rendered body.
 pub struct Reader {
     pub entry: Entry,
@@ -291,6 +301,12 @@ pub struct App {
     /// The Tags tab's rows (filtered and sorted), loaded only on that tab.
     pub tags: Vec<TagInfo>,
     pub tag_sort: TagSort,
+    /// The current view's data as loaded, before the filter: typing a
+    /// filter narrows this without going back to the database.
+    loaded: Loaded,
+    /// Background results were stored since the view was last loaded (see
+    /// `refresh_view`).
+    stale: bool,
     pub entries: Vec<Entry>,
     pub stats: Stats,
     pub reader: Option<Reader>,
@@ -338,6 +354,8 @@ impl App {
             rows: Vec::new(),
             tags: Vec::new(),
             tag_sort: TagSort::default(),
+            loaded: Loaded::default(),
+            stale: false,
             entries: Vec::new(),
             stats: Stats::default(),
             reader: None,
@@ -411,18 +429,22 @@ impl App {
     /// `select` if it is present.
     fn load(&mut self, select: Option<Key>) -> Result<()> {
         self.stats = self.db.stats()?;
-        self.feeds = self.db.feed_summaries()?;
+        self.loaded.feeds = self.db.feed_summaries()?;
+        // Only what this view shows.
+        self.loaded.tag_summaries.clear();
         match self.view().clone() {
-            View::Dashboard => self.entries = self.db.inbox_entries()?,
-            View::Starred => self.entries = self.db.starred_entries()?,
-            View::Feeds => {}
+            View::Dashboard => self.loaded.entries = self.db.inbox_entries()?,
+            View::Starred => self.loaded.entries = self.db.starred_entries()?,
+            View::Feeds => self.loaded.tag_summaries = self.db.tag_summaries()?,
             View::Tags => {
-                self.tags = self.db.tag_list()?;
-                self.tag_sort.apply(&mut self.tags);
+                self.loaded.tags = self.db.tag_list()?;
+                self.tag_sort.apply(&mut self.loaded.tags);
             }
-            View::Entries { feed_id } => self.entries = self.db.entries_for_feed(feed_id)?,
-            View::Tag { name } => self.entries = self.db.entries_for_tag(&name)?,
-            View::Search { query } => self.entries = self.db.search_entries(&query)?,
+            View::Entries { feed_id } => {
+                self.loaded.entries = self.db.entries_for_feed(feed_id)?;
+            }
+            View::Tag { name } => self.loaded.entries = self.db.entries_for_tag(&name)?,
+            View::Search { query } => self.loaded.entries = self.db.search_entries(&query)?,
             View::Reader { entry_id } => {
                 self.reader = self.db.entry(entry_id)?.map(|entry| Reader {
                     text: self.render_entry(&entry),
@@ -430,28 +452,50 @@ impl App {
                 });
             }
         }
+        self.present(select)
+    }
+
+    /// Build the current view's rows from what was loaded, narrowed by the
+    /// filter, and put the cursor on the row `select` if it is present.
+    fn present(&mut self, select: Option<Key>) -> Result<()> {
         let q = self.filter.to_lowercase();
-        if !q.is_empty() {
-            match self.view() {
-                View::Feeds => self.feeds.retain(|s| {
-                    matches(&q, &[&s.feed.title, &s.feed.url])
-                        || s.feed.tags.iter().any(|t| t.to_lowercase().contains(&q))
-                }),
-                View::Tags => self
-                    .tags
-                    .retain(|t| t.summary.name.to_lowercase().contains(&q)),
-                // The reader keeps the (already filtered) list it came from.
-                View::Reader { .. } => {}
-                _ => self.entries.retain(|e| {
-                    let author = e.author.as_deref().unwrap_or_default();
-                    matches(&q, &[&e.title, &e.feed_title, author])
-                        || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
-                }),
+        let filtering = !q.is_empty();
+        self.feeds = self.loaded.feeds.clone();
+        match self.view() {
+            View::Feeds => {
+                if filtering {
+                    self.feeds.retain(|s| {
+                        matches(&q, &[&s.feed.title, &s.feed.url])
+                            || s.feed.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    });
+                }
+                // While filtering, show every match even inside collapsed tags.
+                self.rows = feed_rows(
+                    &self.feeds,
+                    &self.loaded.tag_summaries,
+                    filtering.then_some(q.as_str()),
+                );
+            }
+            View::Tags => {
+                self.tags = self.loaded.tags.clone();
+                if filtering {
+                    self.tags
+                        .retain(|t| t.summary.name.to_lowercase().contains(&q));
+                }
+            }
+            // The reader keeps the (already filtered) list it came from.
+            View::Reader { .. } => {}
+            _ => {
+                self.entries = self.loaded.entries.clone();
+                if filtering {
+                    self.entries.retain(|e| {
+                        let author = e.author.as_deref().unwrap_or_default();
+                        matches(&q, &[&e.title, &e.feed_title, author])
+                            || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    });
+                }
             }
         }
-        // While filtering, show every match even inside collapsed tags.
-        let tags = self.db.tag_summaries()?;
-        self.rows = feed_rows(&self.feeds, &tags, (!q.is_empty()).then_some(q.as_str()));
         let found = select.and_then(|key| match (self.view(), key) {
             (View::Feeds, Key::Tag(name)) => self.rows.iter().position(
                 |r| matches!(r, FeedRow::Tag { name: n, .. } if n.eq_ignore_ascii_case(&name)),
@@ -662,7 +706,9 @@ impl App {
                         self.mode = Mode::Filter;
                     }
                 }
-                self.reload()?;
+                // Narrow what's loaded; no need to go back to the database.
+                let keep = self.selected_key();
+                self.present(keep)?;
             }
             Mode::RenameTag { old, mut name } => match key.code {
                 KeyCode::Esc => {}
@@ -1193,9 +1239,11 @@ impl App {
     /// isn't reloaded while the reader steps through it.
     fn mark_read(&mut self, entry_id: i64, read: bool) -> Result<()> {
         self.db.set_read(entry_id, read)?;
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == entry_id) {
-            e.read = read;
-            e.archived &= read;
+        for list in [&mut self.entries, &mut self.loaded.entries] {
+            if let Some(e) = list.iter_mut().find(|e| e.id == entry_id) {
+                e.read = read;
+                e.archived &= read;
+            }
         }
         Ok(())
     }
@@ -1293,10 +1341,33 @@ impl App {
     /// (In the reader, a reload refreshes the open entry's tags and keeps
     /// the scroll position.)
     pub fn apply_page(&mut self, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<()> {
+        self.store_page(job, result)?;
+        self.refresh_view()
+    }
+
+    /// `apply_page` without updating the view (see `refresh_view`).
+    pub fn store_page(&mut self, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<()> {
         if refresh::store_page(&self.db, &self.tagger, job, result)? > 0 {
-            self.reload()?;
+            self.stale = true;
         }
         Ok(())
+    }
+
+    /// Bring the view up to date after background results were stored, once
+    /// for however many there were. The reader isn't reloaded out from
+    /// under the user; only the counts are.
+    pub fn refresh_view(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.stale) {
+            return Ok(());
+        }
+        if matches!(self.view(), View::Reader { .. }) {
+            self.stats = self.db.stats()?;
+            self.loaded.feeds = self.db.feed_summaries()?;
+            self.feeds = self.loaded.feeds.clone();
+            Ok(())
+        } else {
+            self.reload()
+        }
     }
 
     /// Drain the refresh queue, returning the feeds to fetch now. Feeds that
@@ -1312,7 +1383,16 @@ impl App {
     /// Store the result of fetching `feed`. Called by the event loop when a
     /// background fetch finishes.
     pub fn apply_fetch(&mut self, feed: &Feed, result: FetchResult) -> Result<()> {
+        self.store_fetch(feed, result)?;
+        self.refresh_view()
+    }
+
+    /// `apply_fetch` without updating the view (see `refresh_view`).
+    pub fn store_fetch(&mut self, feed: &Feed, result: FetchResult) -> Result<()> {
         self.in_flight.remove(&feed.id);
+        // Taken first, so a failed store doesn't leave it behind.
+        let requested = self.requested.remove(&feed.id);
+        self.stale = true;
         let report = refresh::store(
             &mut self.db,
             &self.plugins,
@@ -1321,7 +1401,6 @@ impl App {
             result,
             Utc::now(),
         )?;
-        let requested = self.requested.remove(&feed.id);
         if let Some(report) = &report {
             self.page_queue.extend(report.pages.iter().cloned());
         }
@@ -1333,13 +1412,6 @@ impl App {
                 .feed(feed.id)?
                 .map_or_else(|| feed.title.clone(), |f| f.title);
             self.status = Some(format!("{title}: {}", report.describe()));
-        }
-        // Don't reload the reader out from under the user; just update counts.
-        if matches!(self.view(), View::Reader { .. }) {
-            self.stats = self.db.stats()?;
-            self.feeds = self.db.feed_summaries()?;
-        } else {
-            self.reload()?;
         }
         Ok(())
     }
@@ -2522,6 +2594,40 @@ mod tests {
         app.handle_key(key('i'));
         app.handle_key(key('S'));
         assert_eq!(app.tag_sort, TagSort::Name);
+    }
+
+    #[test]
+    fn results_update_the_view_once_per_batch() {
+        let (mut app, feed) = app_with_feed();
+        let other = app.db.add_feed("https://other.example/rss", "").unwrap();
+        let before = app.entries.len();
+        app.store_fetch(&other, fetched(&other, SAMPLE_RSS))
+            .unwrap();
+        app.store_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
+        assert_eq!(app.entries.len(), before, "stored, not shown yet");
+        app.refresh_view().unwrap();
+        assert_eq!(app.entries.len(), before * 2);
+        assert!(!app.stale, "and only once");
+    }
+
+    #[test]
+    fn filtering_narrows_what_was_loaded() {
+        let (mut app, _feed) = app_with_feed();
+        app.handle_key(key('/'));
+        type_str(&mut app, "first");
+        assert_eq!(app.entries.len(), 1);
+        // Something stored meanwhile shows up on the next load, not while
+        // typing.
+        let other = app.db.add_feed("https://other.example/rss", "").unwrap();
+        app.store_fetch(&other, fetched(&other, SAMPLE_RSS))
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(app.entries.len(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.refresh_view().unwrap();
+        assert_eq!(app.entries.len(), 2, "both feeds' first posts");
+        app.handle_key(key('h'));
+        assert_eq!(app.entries.len(), 4, "filter cleared");
     }
 
     #[test]

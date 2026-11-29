@@ -493,9 +493,12 @@ const ENTRIES_WITH_TAG: &str = "SELECT et.entry_id FROM entry_tags et \
 /// Entry tags that count as decided by dear: applied automatically, or
 /// suggested and then accepted or rejected (tags the user added don't
 /// count). `?1` is the tag id; `?2` a feed id to limit it to, or NULL.
-const AUTO_STATS: &str = "SELECT COUNT(*), COALESCE(SUM(state = 'rejected'), 0) \
-     FROM entry_tags WHERE tag_id = ?1 AND source != 'user' AND state != 'suggested' \
-       AND (?2 IS NULL OR entry_id IN (SELECT id FROM entries WHERE feed_id = ?2))";
+/// Driven by the tag's own rows (the `entry_tags_tag` index), joining each to
+/// its entry for the feed, rather than by the feed's entries.
+const AUTO_STATS: &str = "SELECT COUNT(*), COALESCE(SUM(et.state = 'rejected'), 0) \
+     FROM entry_tags et JOIN entries e ON e.id = et.entry_id \
+     WHERE et.tag_id = ?1 AND et.source != 'user' AND et.state != 'suggested' \
+       AND (?2 IS NULL OR e.feed_id = ?2)";
 
 fn auto_stats(conn: &Connection, tag_id: i64, feed_id: Option<i64>) -> rusqlite::Result<AutoStats> {
     conn.query_row(AUTO_STATS, params![tag_id, feed_id], |r| {
@@ -976,26 +979,33 @@ impl Db {
         let mut extra: HashMap<String, (i64, bool, AutoStats, Option<String>)> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT t.id, t.name, t.muted, \
+                // Auto stats for every tag at once (see `AUTO_STATS`).
+                "SELECT t.name, t.muted, \
                    (SELECT COUNT(*) FROM feed_tags WHERE tag_id = t.id), \
                    (SELECT MAX(COALESCE(e.published, e.fetched_at)) FROM entries e \
                     WHERE e.feed_id IN (SELECT feed_id FROM feed_tags WHERE tag_id = t.id) \
                        OR e.id IN (SELECT entry_id FROM entry_tags WHERE tag_id = t.id \
-                                   AND state IN ('accepted', 'auto'))) \
-                 FROM tags t",
+                                   AND state IN ('accepted', 'auto'))), \
+                   COALESCE(a.applied, 0), COALESCE(a.removed, 0) \
+                 FROM tags t LEFT JOIN ( \
+                   SELECT tag_id, COUNT(*) AS applied, SUM(state = 'rejected') AS removed \
+                   FROM entry_tags WHERE source != 'user' AND state != 'suggested' \
+                   GROUP BY tag_id) a ON a.tag_id = t.id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    AutoStats {
+                        applied: r.get(4)?,
+                        removed: r.get(5)?,
+                    },
                 ))
             })?;
             for row in rows {
-                let (id, name, muted, feeds, latest) = row?;
-                let auto = auto_stats(&self.conn, id, None)?;
+                let (name, muted, feeds, latest, auto) = row?;
                 extra.insert(name, (feeds, muted, auto, latest));
             }
         }
@@ -1149,10 +1159,11 @@ impl Db {
         &self,
         suggest: impl Fn(&Subject<'_>, &dyn Fn(&str) -> bool) -> Vec<Suggestion>,
     ) -> Result<usize> {
-        let tx = self.write_tx()?;
+        // Work everything out first, without the write lock (it's the slow
+        // part, and other dear processes need to write meanwhile).
         let mut work = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = self.conn.prepare(
                 "SELECT e.id, e.feed_id, e.title, e.content, e.link, e.author, f.url, f.title, \
                    (SELECT group_concat(name, char(31)) FROM entry_categories \
                     WHERE entry_id = e.id), \
@@ -1184,14 +1195,24 @@ impl Db {
                     tags: &tags,
                 };
                 let boilerplate = |text: &str| {
-                    feed_share(&tx, feed_id, text).is_ok_and(|s| s > BOILERPLATE_SHARE)
+                    feed_share(&self.conn, feed_id, text).is_ok_and(|s| s > BOILERPLATE_SHARE)
                 };
                 work.push((entry_id, feed_id, suggest(&subject, &boilerplate)));
             }
         }
+        let tx = self.write_tx()?;
         let mut added = 0;
         let mut keep: Vec<(i64, Vec<i64>)> = Vec::with_capacity(work.len());
         for (entry_id, feed_id, suggestions) in work {
+            // Deleted (by cleanup, say) since it was read.
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM entries WHERE id = ?1)",
+                [entry_id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
             let (n, ids) = add_suggestions_ids(&tx, entry_id, feed_id, &suggestions)?;
             added += n;
             keep.push((entry_id, ids));
@@ -1459,11 +1480,11 @@ impl Db {
                     }
                     // Counted by the fetch worker; here when it wasn't.
                     let counted;
-                    let terms = if e.terms.is_empty() {
+                    let terms = if e.analysis.terms.is_empty() {
                         counted = crate::keywords::terms(&e.title, &e.content);
                         &counted
                     } else {
-                        &e.terms
+                        &e.analysis.terms
                     };
                     for (t, n) in terms {
                         term.execute(params![id, t, n])?;
@@ -1482,14 +1503,21 @@ impl Db {
         &self,
         terms: impl IntoIterator<Item = &'a str>,
     ) -> Result<HashMap<String, u32>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM entry_terms WHERE term = ?1")?;
+        // A few hundred at a time, well under SQLite's variable limit.
+        const CHUNK: usize = 400;
+        let terms: Vec<&str> = terms.into_iter().collect();
         let mut out = HashMap::new();
-        for term in terms {
-            let df: u32 = stmt.query_row([term], |r| r.get(0))?;
-            if df > 0 {
-                out.insert(term.to_string(), df);
+        for chunk in terms.chunks(CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "SELECT term, COUNT(*) FROM entry_terms WHERE term IN ({marks}) GROUP BY term"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+            })?;
+            for row in rows {
+                let (term, df) = row?;
+                out.insert(term, df);
             }
         }
         Ok(out)
@@ -2048,6 +2076,40 @@ mod tests {
             "gone with their entries"
         );
         assert_eq!(db.keyword_docs().unwrap(), 0);
+    }
+
+    #[test]
+    fn many_terms_are_looked_up_in_chunks() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let words: Vec<String> = (0..1000).map(|i| format!("word{i:04}")).collect();
+        let body = words.join(" ");
+        db.insert_entries(
+            f.id,
+            &[NewEntry {
+                guid: "1".into(),
+                title: "t".into(),
+                content: body,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let stored: Vec<String> = db
+            .conn
+            .prepare("SELECT term FROM entry_terms")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(stored.len(), crate::keywords::MAX_TERMS);
+        // More than one chunk's worth, including some no entry has.
+        let missing: Vec<String> = (0..200).map(|i| format!("missing{i}")).collect();
+        let asked: Vec<&str> = stored.iter().chain(&missing).map(String::as_str).collect();
+        assert!(asked.len() > 400);
+        let df = db.term_dfs(asked.iter().copied()).unwrap();
+        assert_eq!(df.len(), stored.len());
+        assert!(df.values().all(|&n| n == 1));
     }
 
     #[test]

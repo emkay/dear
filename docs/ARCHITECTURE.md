@@ -28,8 +28,17 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
   browser), so key handling is unit tested without a terminal.
 - **Workers never touch the database.** `Refresher` runs a fixed pool of
   threads that fetch and parse feeds, run plugins' `on_entries_fetched`, and
-  count each entry's words for keywords. Results come back over a channel and are stored on the main
-  thread by `refresh::store`. The `dear refresh` command uses the same pool.
+  read each entry for keywords (`keywords::analyze`: terms, spellings,
+  stemmed text), so the UI thread only stores and scores. Results come back over a channel and are stored on the main
+  thread by `refresh::store`. Each loop pass stores every finished result
+  (`App::store_fetch` / `store_page`), then reloads the view once
+  (`App::refresh_view`). The `dear refresh` command uses the same pool.
+- **The view is loaded once and filtered in memory.** `App::load` reads only
+  what the current view shows; `App::present` applies the filter and
+  places the cursor, so typing a filter doesn't query the database.
+- **Long jobs don't hold the write lock.** `dear retag` and the keyword
+  recount work everything out first and take SQLite's write lock only to
+  write, so a TUI running at the same time isn't locked out.
 - **`ui.rs` only reads `App`**, apart from recording the list height for
   paging.
 

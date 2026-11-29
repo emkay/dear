@@ -331,7 +331,7 @@ fn fetch(fetcher: &dyn Fetcher, plugins: &Registry, feed: &Feed) -> FetchResult 
         // off the UI thread.
         plugins.entries_fetched(feed, &mut parsed.entries);
         for e in &mut parsed.entries {
-            e.terms = keywords::terms(&e.title, &e.content);
+            e.analysis = keywords::analyze(&e.title, &e.content);
         }
         Ok(parsed)
     })
@@ -474,18 +474,26 @@ pub fn store(
                 let mut s = tagger.suggest(&subject);
                 plugins.suggest_tags(feed, e, &mut s);
                 if uses_terms && is_new.contains(&i) {
-                    let df = db.term_dfs(e.terms.iter().map(|(t, _)| t.as_str()))?;
+                    // Entries a test (or plugin) stored without the worker.
+                    let analysed;
+                    let analysis = if e.analysis.terms.is_empty() {
+                        analysed = keywords::analyze(&e.title, &e.content);
+                        &analysed
+                    } else {
+                        &e.analysis
+                    };
+                    let df = db.term_dfs(analysis.terms.iter().map(|(t, _)| t.as_str()))?;
                     let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
                     s.extend(tagger.keyword_suggestions(
                         &subject,
-                        &e.terms,
+                        analysis,
                         lookup,
                         docs,
                         &known,
                         &boilerplate,
                     ));
                     if let Some(model) = &model {
-                        s.extend(tagger.learned_suggestions(model, &e.terms, lookup, docs));
+                        s.extend(tagger.learned_suggestions(model, &analysis.terms, lookup, docs));
                     }
                 }
                 let s = tagger.finish(&feed.title, s, &[]);

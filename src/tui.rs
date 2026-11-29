@@ -61,14 +61,18 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, refresher: &Refresh
         for page in app.page_queue.drain(..) {
             refresher.spawn_page(page);
         }
+        // Store whatever finished, then update the view once.
         while let Some(done) = refresher.try_recv() {
             let stored = match done {
-                Done::Feed { feed, result } => app.apply_fetch(&feed, result),
-                Done::Page { job, result } => app.apply_page(&job, result),
+                Done::Feed { feed, result } => app.store_fetch(&feed, result),
+                Done::Page { job, result } => app.store_page(&job, result),
             };
             if let Err(e) = stored {
                 app.status = Some(format!("error: {e:#}"));
             }
+        }
+        if let Err(e) = app.refresh_view() {
+            app.status = Some(format!("error: {e:#}"));
         }
         if let Some(link) = app.open_request.take() {
             open_in_browser(app, &link);

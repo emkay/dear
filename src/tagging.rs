@@ -346,10 +346,17 @@ impl Tagger {
     ) -> Vec<Suggestion> {
         let mut out = self.suggest(subject);
         if self.uses_terms() {
-            let terms = keywords::terms(subject.title, subject.content);
+            let analysis = keywords::analyze(subject.title, subject.content);
             let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
-            out.extend(self.keyword_suggestions(subject, &terms, lookup, docs, known, boilerplate));
-            out.extend(self.learned_suggestions(model, &terms, lookup, docs));
+            out.extend(self.keyword_suggestions(
+                subject,
+                &analysis,
+                lookup,
+                docs,
+                known,
+                boilerplate,
+            ));
+            out.extend(self.learned_suggestions(model, &analysis.terms, lookup, docs));
         }
         self.finish(subject.feed_title, out, subject.tags)
     }
@@ -382,7 +389,7 @@ impl Tagger {
     pub fn keyword_suggestions(
         &self,
         subject: &Subject<'_>,
-        terms: &[(String, u32)],
+        analysis: &keywords::Analysis,
         df: impl Fn(&str) -> u32,
         docs: u32,
         known: &Known,
@@ -391,10 +398,10 @@ impl Tagger {
         if self.max_keywords == 0 {
             return Vec::new();
         }
-        let spellings = keywords::surfaces(subject.title, subject.content);
+        let spellings = &analysis.surfaces;
         let exclude: Vec<String> = keywords::words(subject.feed_title).collect();
         let ranked = keywords::rank(
-            terms,
+            &analysis.terms,
             df,
             docs,
             &exclude,
@@ -407,15 +414,7 @@ impl Tagger {
                 }
             },
         );
-        // The entry's words, stemmed, to find longer tags in.
-        let text = format!(
-            " {} ",
-            keywords::term_key(&format!(
-                "{} {}",
-                subject.title,
-                plain_text(subject.content)
-            ))
-        );
+        let text = &analysis.text;
         let longer = |term: &str| -> Option<&String> {
             let words: Vec<&str> = term.split(' ').collect();
             known
@@ -1020,7 +1019,7 @@ mod tests {
                     if chains.</p><p>The Linux Foundation said so. Ask the Linux \
                     Foundation.</p><p>Also Kubernetes and kubernetes.</p>";
         let s = subject(title, body, &[]);
-        let terms = keywords::terms(title, body);
+        let terms = keywords::analyze(title, body);
         let rare = [
             "pattern match",
             "pattern",
@@ -1057,7 +1056,7 @@ mod tests {
         );
         let body = format!("{body}<p>pattern matching rules!</p>");
         let s2 = subject(title, &body, &[]);
-        let terms2 = keywords::terms(title, &body);
+        let terms2 = keywords::analyze(title, &body);
         let got = tagger.keyword_suggestions(&s2, &terms2, df_for(&rare), 100, &known, none);
         assert_eq!(names(&got)[0], "Pattern Matching Rules");
         let known = tagger.known(&["Kubernetes".into()]);

@@ -66,9 +66,9 @@ pub struct NewEntry {
     pub content: String,
     /// The feed's own categories for this entry (`<category>`), tidied.
     pub categories: Vec<String>,
-    /// Word counts for keyword suggestions, computed on the fetch worker
-    /// (see `keywords::terms`).
-    pub terms: Vec<(String, u32)>,
+    /// What keyword suggestions need, worked out on the fetch worker (see
+    /// `keywords::analyze`); empty until then.
+    pub analysis: crate::keywords::Analysis,
 }
 
 /// Where a tag suggestion came from.

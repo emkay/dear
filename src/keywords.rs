@@ -52,11 +52,37 @@ struct Block {
 /// title's and body's words, without stop words, numbers or very short
 /// words, plus two-word phrases ("pattern match") that occur at least twice
 /// or in the title.
-pub fn terms(title: &str, html: &str) -> Vec<(String, u32)> {
+pub fn terms(title: &str, html: &str) -> Terms {
+    count_terms(&blocks(title, html))
+}
+
+/// What keyword suggestions need of an entry, worked out once (on the
+/// fetch worker): its `terms`, their `surfaces`, and its words stemmed
+/// (`term_key` of the title and text, padded with spaces) for finding
+/// longer tag names in it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Analysis {
+    pub terms: Terms,
+    pub surfaces: HashMap<String, Surface>,
+    pub text: String,
+}
+
+/// Read an entry once for everything in [`Analysis`].
+pub fn analyze(title: &str, html: &str) -> Analysis {
+    let blocks = blocks(title, html);
+    let text = term_key(&format!("{title} {}", crate::html::plain_text(html)));
+    Analysis {
+        terms: count_terms(&blocks),
+        surfaces: spellings(&blocks),
+        text: format!(" {text} "),
+    }
+}
+
+fn count_terms(blocks: &[Block]) -> Terms {
     let mut counts: HashMap<String, u32> = HashMap::new();
     // Weighted count, and whether it's in the title or more than once.
     let mut phrases: HashMap<String, (u32, bool)> = HashMap::new();
-    for block in blocks(title, html) {
+    for block in blocks {
         let mut prev: Option<(String, u32)> = None;
         for token in &block.tokens {
             let Some(token) = token else {
@@ -109,6 +135,10 @@ pub struct Surface {
 
 /// Spellings of an entry's terms (keys as in `terms`).
 pub fn surfaces(title: &str, html: &str) -> HashMap<String, Surface> {
+    spellings(&blocks(title, html))
+}
+
+fn spellings(blocks: &[Block]) -> HashMap<String, Surface> {
     #[derive(Default)]
     struct Seen {
         spellings: HashMap<String, u32>,
@@ -131,7 +161,7 @@ pub fn surfaces(title: &str, html: &str) -> HashMap<String, Surface> {
         }
     };
     let capital = |w: &str| w.chars().next().is_some_and(char::is_uppercase);
-    for block in blocks(title, html) {
+    for block in blocks {
         let mut prev: Option<&Token> = None;
         for token in &block.tokens {
             let Some(token) = token else {

@@ -561,7 +561,7 @@ pub fn parse(bytes: &[u8], url: &str) -> Result<ParsedFeed> {
                 published: e.published.or(e.updated),
                 content,
                 categories: categories(&e.categories),
-                terms: Vec::new(), // counted by the fetch worker
+                analysis: Default::default(), // by the fetch worker
             }
         })
         .collect();
