@@ -242,10 +242,68 @@ pub fn tag_name(raw: &str) -> Option<String> {
 }
 
 /// What makes two tag names the same tag: case (ASCII, like the database's
-/// NOCASE) and `-` / `_` versus spaces don't count, so "Machine-Learning"
-/// and "machine learning" are one tag. Matches `TAG_KEY_SQL` in `db.rs`.
+/// NOCASE), `-` / `_` versus spaces, and the plural of the last word don't
+/// count, so "Machine-Learning" and "machine learning" are one tag, and so
+/// are "Video Games" and "video game". Stored in `tags.key`; bump
+/// `TAG_KEY_VERSION` when this changes.
 pub fn tag_key(name: &str) -> String {
-    name.replace(['-', '_'], " ").to_ascii_lowercase()
+    let lower = name.replace(['-', '_'], " ").to_ascii_lowercase();
+    let mut words: Vec<&str> = lower.split_whitespace().collect();
+    let last = words.pop().map(singular).unwrap_or_default();
+    words.push(&last);
+    words.join(" ")
+}
+
+/// Changes whenever `tag_key` does, so stored keys are recomputed.
+pub const TAG_KEY_VERSION: i64 = 1;
+
+/// A key both the singular and plural of an English noun map to: "games"
+/// and "game" give "game", "stories" and "story" "story", "movies" and
+/// "movie" "movy", "caches" and "cache" "cach", "boxes" and "box" "box".
+/// Only for plain ASCII words of four letters or more; words that merely
+/// end in s ("news", "series", "status", "analysis", "class") are left
+/// alone. Not a real singular: it only has to be the same for both forms.
+fn singular(word: &str) -> String {
+    /// Words ending in s that aren't plurals (or whose singular is
+    /// something else).
+    const KEEP: &[&str] = &[
+        "athletics",
+        "chaos",
+        "economics",
+        "ethics",
+        "gymnastics",
+        "kudos",
+        "mathematics",
+        "means",
+        "news",
+        "physics",
+        "politics",
+        "series",
+        "species",
+    ];
+    let w = word;
+    if w.len() < 4
+        || !w.bytes().all(|b| b.is_ascii_lowercase())
+        || KEEP.binary_search(&w).is_ok()
+        || ["ss", "us", "is"].iter().any(|end| w.ends_with(end))
+    {
+        return w.to_string();
+    }
+    let sibilant = |stem: &str| {
+        ["s", "x", "z", "ch", "sh"]
+            .iter()
+            .any(|e| stem.ends_with(e))
+    };
+    if let Some(stem) = w.strip_suffix("ies").or_else(|| w.strip_suffix("ie")) {
+        return format!("{stem}y");
+    }
+    if let Some(stem) = w.strip_suffix("es").filter(|s| sibilant(s)) {
+        return stem.to_string();
+    }
+    if let Some(stem) = w.strip_suffix('e').filter(|s| sibilant(s)) {
+        return stem.to_string();
+    }
+    w.strip_suffix('s').unwrap_or(w).to_string()
 }
 
 /// Split a comma-separated list of tags, tidying each and dropping
@@ -275,6 +333,42 @@ mod tests {
         );
         assert_eq!(tag_key("Machine-Learning"), tag_key("machine_learning"));
         assert_eq!(tag_key("Machine-Learning"), "machine learning");
+    }
+
+    #[test]
+    fn plurals_are_the_same_tag() {
+        let same = [
+            ("Video Games", "video game"),
+            ("unions", "Union"),
+            ("stories", "story"),
+            ("movies", "movie"),
+            ("caches", "cache"),
+            ("matches", "match"),
+            ("boxes", "box"),
+            ("cases", "case"),
+            ("classes", "class"),
+            ("licenses", "license"),
+            ("sizes", "size"),
+            ("data centers", "Data-Center"),
+        ];
+        for (a, b) in same {
+            assert_eq!(tag_key(a), tag_key(b), "{a} / {b}");
+        }
+        let different = [
+            ("news", "new"),
+            ("series", "sery"),
+            ("status", "statu"),
+            ("analysis", "analysi"),
+            ("chess", "ches"),
+            ("bus", "bu"),
+            ("games night", "game night"), // only the last word
+            ("café", "cafés"),
+        ];
+        for (a, b) in different {
+            assert_ne!(tag_key(a), tag_key(b), "{a} / {b}");
+        }
+        assert_eq!(tag_key("  Rust  "), "rust");
+        assert_eq!(tag_key(""), "");
         assert_eq!(
             tag_name("\u{1b}[31mred\u{7}\u{202e}").as_deref(),
             Some("[31mred")

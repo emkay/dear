@@ -20,13 +20,12 @@ use crate::learn::{EXAMPLES_PER_TAG, Model};
 use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_key, tag_name};
 
 /// Categories feeds use for "no category", and other names that say
-/// nothing about an entry. Compared by `tag_key`.
+/// nothing about an entry. Compared by `tag_key`, so plurals ("Posts") are
+/// covered too.
 const JUNK: &[&str] = &[
     "all",
     "article",
-    "articles",
     "blog",
-    "blogs",
     "default",
     "featured",
     "feed",
@@ -41,11 +40,9 @@ const JUNK: &[&str] = &[
     "none",
     "null",
     "other",
-    "others",
     "post",
-    "posts",
     "rss",
-    "top stories",
+    "top story",
     "uncategorised",
     "uncategorized",
     "undefined",
@@ -941,6 +938,7 @@ mod tests {
                 suggestion("js", TagSource::Category),
                 suggestion("JavaScript", TagSource::Keyword), // the same tag
                 suggestion("Uncategorized", TagSource::Category),
+                suggestion("Posts", TagSource::Page), // junk, as a plural
                 suggestion("Sponsored", TagSource::Page),
                 suggestion("the weekly", TagSource::Category), // the feed's name
                 suggestion("2024", TagSource::Category),

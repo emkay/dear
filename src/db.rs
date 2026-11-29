@@ -10,8 +10,8 @@ use rusqlite::{
 };
 
 use crate::model::{
-    AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagInfo, TagSource,
-    TagState, TagSummary, tag_key, tag_name,
+    AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TAG_KEY_VERSION,
+    TagInfo, TagSource, TagState, TagSummary, tag_key, tag_name,
 };
 use crate::tagging::{Subject, plain_text};
 
@@ -169,6 +169,14 @@ WHERE state = 'suggested'
     r#"
 CREATE INDEX tags_key ON tags (lower(replace(replace(name, '-', ' '), '_', ' ')));
 "#,
+    // 16: tags are looked up by a stored `key` (`model::tag_key`), which
+    // also ignores plurals ("Video Games" is "video game"): SQL can't
+    // compute that, so `Db::open` fills it in. Replaces 15's index.
+    r#"
+DROP INDEX tags_key;
+ALTER TABLE tags ADD COLUMN key TEXT;
+CREATE INDEX tags_by_key ON tags (key);
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -218,21 +226,29 @@ const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
      JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
 
-/// `model::tag_key` in SQL, for the `tags_key` index (SQLite's `lower` only
-/// folds ASCII, like `tag_key`).
-const TAG_KEY_SQL: &str = "lower(replace(replace(name, '-', ' '), '_', ' '))";
-
 /// The stored tag `name` is the same tag as (see `model::tag_key`), or
 /// `name` itself when there is none yet.
 fn resolve_tag(conn: &Connection, name: &str) -> rusqlite::Result<String> {
     Ok(conn
         .query_row(
-            &format!("SELECT name FROM tags WHERE {TAG_KEY_SQL} = ?1 ORDER BY id LIMIT 1"),
+            "SELECT name FROM tags WHERE key = ?1 ORDER BY id LIMIT 1",
             [tag_key(name)],
             |r| r.get(0),
         )
         .optional()?
         .unwrap_or_else(|| name.to_string()))
+}
+
+/// The tag `name` is (see `resolve_tag`), created if there is none: its id
+/// and stored name.
+fn ensure_tag(conn: &Connection, name: &str) -> rusqlite::Result<(i64, String)> {
+    let name = resolve_tag(conn, name)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO tags (name, key) VALUES (?1, ?2)",
+        params![name, tag_key(&name)],
+    )?;
+    let id = conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
+    Ok((id, name))
 }
 
 /// Share of feed `feed_id`'s entries whose title or text contains `text`
@@ -439,10 +455,7 @@ fn add_suggestions(
         let Some(name) = tag_name(&s.tag) else {
             continue;
         };
-        let name = resolve_tag(conn, &name)?;
-        conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
-        let tag_id: i64 =
-            conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
+        let (tag_id, _) = ensure_tag(conn, &name)?;
         let state = if s.accept {
             TagState::Accepted
         } else if may_auto(conn, tag_id, entry_id, feed_id, s.source)? {
@@ -517,6 +530,8 @@ const LIFETIME_READ: &str = "lifetime_read";
 const KEYWORD_DOCS: &str = "keyword_docs";
 /// The `keywords::VERSION` the stored frequencies were counted with.
 const TERMS_VERSION: &str = "keyword_terms_version";
+/// The `model::TAG_KEY_VERSION` stored tag keys were computed with.
+const TAG_KEYS: &str = "tag_key_version";
 /// Most tag suggestions stored per entry at a time.
 const MAX_SUGGESTIONS: usize = 50;
 const SEARCH_INSERT: &str = "INSERT INTO entries_fts (rowid, title, body) VALUES (?1, ?2, ?3)";
@@ -545,6 +560,7 @@ impl Db {
         db.index_for_search().context("building the search index")?;
         db.recount_terms()
             .context("recounting keyword statistics")?;
+        db.fill_tag_keys().context("computing tag keys")?;
         Ok(db)
     }
 
@@ -566,6 +582,36 @@ impl Db {
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             params![TERMS_VERSION, crate::keywords::VERSION],
         )?;
+        Ok(())
+    }
+
+    /// Compute `tags.key` where it's missing (tags from migrations, or an
+    /// older dear) or was computed by an older `tag_key`. Tags that now
+    /// share a key are merged by `merge_tags`.
+    fn fill_tag_keys(&self) -> Result<()> {
+        let stale = self.counter(TAG_KEYS)? != TAG_KEY_VERSION;
+        let tx = self.write_tx()?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(if stale {
+                "SELECT id, name FROM tags"
+            } else {
+                "SELECT id, name FROM tags WHERE key IS NULL"
+            })?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, name) in rows {
+            tx.execute(
+                "UPDATE tags SET key = ?2 WHERE id = ?1",
+                params![id, tag_key(&name)],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![TAG_KEYS, TAG_KEY_VERSION],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -728,12 +774,10 @@ impl Db {
         let tx = self.write_tx()?;
         tx.execute("DELETE FROM feed_tags WHERE feed_id = ?1", [feed_id])?;
         for name in tags.iter().filter_map(|t| tag_name(t)) {
-            let name = resolve_tag(&tx, &name)?;
-            tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+            let (tag_id, _) = ensure_tag(&tx, &name)?;
             tx.execute(
-                "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
-                 SELECT ?1, id FROM tags WHERE name = ?2",
-                params![feed_id, name],
+                "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) VALUES (?1, ?2)",
+                params![feed_id, tag_id],
             )?;
         }
         prune_tags(&tx)?;
@@ -785,8 +829,8 @@ impl Db {
                 // Same tag (perhaps a change of case), or a new name.
                 _ => {
                     tx.execute(
-                        "UPDATE tags SET name = ?2 WHERE id = ?1",
-                        params![old_id, new],
+                        "UPDATE tags SET name = ?2, key = ?3 WHERE id = ?1",
+                        params![old_id, new, tag_key(&new)],
                     )?;
                 }
             },
@@ -986,13 +1030,11 @@ impl Db {
             bail!("tag name is empty");
         };
         let tx = self.write_tx()?;
-        let name = resolve_tag(&tx, &name)?;
-        tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
+        let (tag_id, _) = ensure_tag(&tx, &name)?;
         tx.execute(
-            "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
-             SELECT ?1, id, ?3, ?4 FROM tags WHERE name = ?2 \
+            "INSERT INTO entry_tags (entry_id, tag_id, state, source) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (entry_id, tag_id) DO UPDATE SET state = excluded.state",
-            params![entry_id, name, state.as_str(), source.as_str()],
+            params![entry_id, tag_id, state.as_str(), source.as_str()],
         )?;
         bump_tag_model(&tx)?;
         tx.commit()?;
@@ -2331,6 +2373,72 @@ mod tests {
         db.rename_tag("Machine Learning", Some("machine-learning"))
             .unwrap();
         assert_eq!(db.tag_names().unwrap(), vec!["machine-learning"]);
+    }
+
+    #[test]
+    fn plurals_are_one_tag() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 2);
+        db.set_feed_tags(f.id, &["Video Games".into()]).unwrap();
+        db.set_entry_tag(ids[0], "union", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.suggest_tags(
+            f.id,
+            &[("1", vec![suggestion("Unions", TagSource::Category, false)])],
+        )
+        .unwrap();
+        db.set_entry_tag(ids[1], "video game", TagState::Accepted, TagSource::User)
+            .unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["Video Games", "union"]);
+        assert_eq!(
+            states(&db, ids[1]),
+            vec![("union".into(), "auto"), ("Video Games".into(), "accepted")]
+        );
+        // "news" isn't the plural of "new".
+        db.set_entry_tag(ids[0], "new", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(ids[0], "news", TagState::Accepted, TagSource::User)
+            .unwrap();
+        assert_eq!(db.tag_names().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn tag_keys_are_filled_in_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dear.db");
+        {
+            let db = Db::open(&path).unwrap();
+            // As an older dear (or a migration) would leave them.
+            db.conn
+                .execute_batch(
+                    "INSERT INTO tags (name) VALUES ('Union'), ('unions'), ('Data Centers'); \
+                     INSERT INTO tags (name, key) VALUES ('data center', 'stale');",
+                )
+                .unwrap();
+            db.conn
+                .execute("DELETE FROM counters WHERE name = ?1", [TAG_KEYS])
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let keys: Vec<(String, String)> = db
+            .conn
+            .prepare("SELECT name, key FROM tags ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                ("Union".into(), "union".into()),
+                ("unions".into(), "union".into()),
+                ("Data Centers".into(), "data center".into()),
+                ("data center".into(), "data center".into()),
+            ]
+        );
+        assert_eq!(db.merge_tags([]).unwrap(), 2);
+        assert_eq!(db.tag_names().unwrap(), vec!["Union", "Data Centers"]);
     }
 
     #[test]

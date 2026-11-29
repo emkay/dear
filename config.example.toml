@@ -73,9 +73,9 @@ max_learned = 2
 # ignore = ["sponsored", "podcast"]
 
 # Other names for a tag. They become the tag everywhere: on new entries, when
-# you type them, and (at startup) on tags already stored under them. Case and
-# `-` / `_` versus spaces never matter ("Machine-Learning" is "machine
-# learning") and need no alias.
+# you type them, and (at startup) on tags already stored under them. Case,
+# `-` / `_` versus spaces and plurals never matter ("Machine-Learning" is
+# "machine learning", "Video Games" is "video game") and need no alias.
 # [tags.aliases]
 # javascript = ["js", "ecmascript"]
 # rust = ["rustlang"]

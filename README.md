@@ -48,8 +48,9 @@ categories, your rules, distinctive words and phrases, article metadata
 (`page-metadata` plugin), and what you tagged before. `t` shows an entry's
 tags: `y` keeps, `n` removes (it won't come back), `a` adds. Tags you keep
 removing, muted tags (`i` on the Tags tab) and new words are only suggested
-(`~N`). Use `[tags.aliases]` to merge names, `[tags.implies]` to add related
-tags, and `ignore` to drop some.
+(`~N`). Case, hyphens and plurals don't make a different tag ("Video
+Games" is "video game"); use `[tags.aliases]` for other names,
+`[tags.implies]` to add related tags, and `ignore` to drop some.
 
 ## Docs
 
