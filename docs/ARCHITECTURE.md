@@ -124,6 +124,10 @@ spaces, and the plural of the last word don't count ("Video Games" is
 cautious: plain ASCII words of four letters or more, and not words that
 only end in s ("news", "series", "status", "analysis", "class"). Acronyms
 with a lowercase s are plurals too ("APIs" is "API"), told apart by case.
+All lowercase ("apis") can't be told from "analysis" by spelling, so its key
+keeps the s; lookups then fall back to an acronym tag without it ("API"),
+a new acronym tag takes over a stored lowercase plural, and `merge_tags`
+merges ones already stored.
 The key is
 stored in `tags.key` (SQL can't compute it), filled in at open for tags
 without one, and recomputed when `TAG_KEY_VERSION` changes. Tags are looked

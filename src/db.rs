@@ -11,7 +11,7 @@ use rusqlite::{
 
 use crate::model::{
     AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TAG_KEY_VERSION,
-    TagInfo, TagSource, TagState, TagSummary, tag_key, tag_name,
+    TagInfo, TagSource, TagState, TagSummary, ends_in_acronym, tag_key, tag_name,
 };
 use crate::tagging::{Subject, plain_text};
 
@@ -226,26 +226,54 @@ const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
      JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
 
+/// The oldest tag stored with `key`.
+fn tag_by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<(i64, String)>> {
+    conn.query_row(
+        "SELECT id, name FROM tags WHERE key = ?1 ORDER BY id LIMIT 1",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// The stored tag `name` is the same tag as (see `model::tag_key`), or
-/// `name` itself when there is none yet.
+/// `name` itself when there is none yet. A lowercase acronym plural
+/// ("apis") is the acronym's tag when there is one ("API"): its key keeps
+/// the s, since by spelling alone it could be a word like "analysis".
 fn resolve_tag(conn: &Connection, name: &str) -> rusqlite::Result<String> {
-    Ok(conn
-        .query_row(
-            "SELECT name FROM tags WHERE key = ?1 ORDER BY id LIMIT 1",
-            [tag_key(name)],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or_else(|| name.to_string()))
+    let key = tag_key(name);
+    if let Some((_, found)) = tag_by_key(conn, &key)? {
+        return Ok(found);
+    }
+    if let Some(stem) = key.strip_suffix('s')
+        && let Some((_, found)) = tag_by_key(conn, stem)?
+        && ends_in_acronym(&found)
+    {
+        return Ok(found);
+    }
+    Ok(name.to_string())
 }
 
 /// The tag `name` is (see `resolve_tag`), created if there is none: its id
-/// and stored name.
+/// and stored name. A new acronym tag ("API") takes over a tag stored as its
+/// lowercase plural ("apis"), renaming it.
 fn ensure_tag(conn: &Connection, name: &str) -> rusqlite::Result<(i64, String)> {
     let name = resolve_tag(conn, name)?;
+    let key = tag_key(&name);
+    if ends_in_acronym(&name)
+        && tag_by_key(conn, &key)?.is_none()
+        && let Some((id, plural)) = tag_by_key(conn, &format!("{key}s"))?
+        && !ends_in_acronym(&plural)
+    {
+        conn.execute(
+            "UPDATE tags SET name = ?2, key = ?3 WHERE id = ?1",
+            params![id, name, key],
+        )?;
+        return Ok((id, name));
+    }
     conn.execute(
         "INSERT OR IGNORE INTO tags (name, key) VALUES (?1, ?2)",
-        params![name, tag_key(&name)],
+        params![name, key],
     )?;
     let id = conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
     Ok((id, name))
@@ -1179,6 +1207,13 @@ impl Db {
                 None => {
                     first.insert(tag_key(name), name);
                 }
+            }
+        }
+        // Lowercase acronym plurals ("apis") into their acronym ("API").
+        for acronym in names.iter().filter(|n| ends_in_acronym(n)) {
+            let plural = format!("{}s", tag_key(acronym));
+            for name in names.iter().filter(|n| tag_key(n) == plural) {
+                merges.push((name.clone(), acronym.clone()));
             }
         }
         for (alias, tag) in aliases {
@@ -2400,6 +2435,55 @@ mod tests {
         db.set_entry_tag(ids[0], "news", TagState::Accepted, TagSource::User)
             .unwrap();
         assert_eq!(db.tag_names().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn lowercase_acronym_plurals_join_the_acronym() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 3);
+        // "apis" first: with no "API" yet it's a tag of its own...
+        db.set_entry_tag(ids[0], "apis", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(ids[1], "analysis", TagState::Accepted, TagSource::User)
+            .unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["apis", "analysis"]);
+        // ...until "API" comes along and takes it over, entries and all.
+        db.set_feed_tags(f.id, &["API".into()]).unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["API", "analysis"]);
+        assert_eq!(states(&db, ids[0]), vec![("API".into(), "accepted")]);
+        // Later spellings land on it, in any case.
+        for name in ["Apis", "apis", "API"] {
+            db.set_entry_tag(ids[2], name, TagState::Accepted, TagSource::User)
+                .unwrap();
+        }
+        assert_eq!(states(&db, ids[2]), vec![("API".into(), "accepted")]);
+        db.set_entry_tag(ids[2], "rest apis", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(ids[2], "REST API", TagState::Accepted, TagSource::User)
+            .unwrap();
+        assert_eq!(
+            states(&db, ids[2]),
+            vec![("API".into(), "accepted"), ("REST API".into(), "accepted")]
+        );
+        // Only onto an acronym: "news" doesn't join "new".
+        db.set_entry_tag(ids[2], "new", TagState::Accepted, TagSource::User)
+            .unwrap();
+        db.set_entry_tag(ids[2], "news", TagState::Accepted, TagSource::User)
+            .unwrap();
+        assert_eq!(states(&db, ids[2]).len(), 4);
+    }
+
+    #[test]
+    fn stored_lowercase_acronym_plurals_are_merged() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO tags (name, key) VALUES ('apis', 'apis'), ('API', 'api'), \
+                 ('new', 'new'), ('news', 'news');",
+            )
+            .unwrap();
+        assert_eq!(db.merge_tags([]).unwrap(), 1);
+        assert_eq!(db.tag_names().unwrap(), vec!["API", "new", "news"]);
     }
 
     #[test]

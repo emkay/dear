@@ -267,13 +267,26 @@ pub const TAG_KEY_VERSION: i64 = 2;
 /// "APIs" is the plural of "API": capitals (two or more) and a lowercase
 /// s. Told apart by case, so "analysis" and "basis" are left alone.
 fn acronym_plural(word: &str) -> Option<&str> {
-    let acronym = word.strip_suffix('s')?;
-    (acronym.len() >= 2
-        && acronym
+    word.strip_suffix('s').filter(|a| is_acronym(a))
+}
+
+/// Two or more capitals or digits, at least one a capital ("API", "MP3").
+fn is_acronym(word: &str) -> bool {
+    word.len() >= 2
+        && word
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        && acronym.bytes().any(|b| b.is_ascii_uppercase()))
-    .then_some(acronym)
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// Whether a tag name's last word is an acronym ("REST API"). Written in
+/// lowercase, its plural ("rest apis") can't be told from a word like
+/// "analysis" by itself, so the database merges the two only when the
+/// acronym tag exists (see `db::resolve_tag`).
+pub fn ends_in_acronym(name: &str) -> bool {
+    name.split([' ', '-', '_'])
+        .next_back()
+        .is_some_and(is_acronym)
 }
 
 /// A key both the singular and plural of an English noun map to: "games"
@@ -391,10 +404,13 @@ mod tests {
             ("AWS", "AW"), // capital S: not a plural
             ("iOS", "io"),
             ("Ss", "s"),
+            ("apis", "API"), // by itself; see `db::resolve_tag`
         ];
         for (a, b) in different {
             assert_ne!(tag_key(a), tag_key(b), "{a} / {b}");
         }
+        assert!(ends_in_acronym("REST API") && ends_in_acronym("mp3-MP3"));
+        assert!(!ends_in_acronym("APIs") && !ends_in_acronym("Api") && !ends_in_acronym("A"));
         assert_eq!(tag_key("  Rust  "), "rust");
         assert_eq!(tag_key(""), "");
         assert_eq!(
