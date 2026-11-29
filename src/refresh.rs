@@ -9,6 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeDelta, Utc};
@@ -24,6 +25,11 @@ pub type FetchResult = Result<Response<ParsedFeed>>;
 
 /// Most article pages fetched for one feed refresh.
 pub const MAX_PAGES: usize = 20;
+
+/// How long a host that throttles page requests gets no more of them,
+/// when it doesn't say (`Retry-After`), and the most it can ask for.
+const PAGE_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAX_PAGE_BACKOFF: Duration = Duration::from_secs(24 * 3600);
 
 /// An article page to fetch for a new entry (for plugins that want pages).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +70,30 @@ pub enum Done {
 struct Queue {
     pending: VecDeque<Job>,
     busy_hosts: HashMap<String, usize>,
+    /// Hosts that throttled a page request, and until when their pages
+    /// are skipped. Pages are queued one at a time, so pages queued after
+    /// the throttled response must be skipped too, not just those waiting.
+    throttled_pages: HashMap<String, Instant>,
     closed: bool,
+}
+
+impl Queue {
+    /// Whether pages from `host` are skipped at `now`. Forgets expired hosts.
+    fn pages_throttled(&mut self, host: &str, now: Instant) -> bool {
+        match self.throttled_pages.get(host) {
+            Some(&until) if until > now => true,
+            Some(_) => {
+                self.throttled_pages.remove(host);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn throttle_pages(&mut self, host: &str, now: Instant, retry_after: Option<Duration>) {
+        let wait = retry_after.unwrap_or(PAGE_BACKOFF).min(MAX_PAGE_BACKOFF);
+        self.throttled_pages.insert(host.to_string(), now + wait);
+    }
 }
 
 struct Shared {
@@ -186,7 +215,9 @@ fn next_job(
 
 /// A page fetch the server throttled (429 / 503).
 #[derive(Debug)]
-struct Throttled;
+struct Throttled {
+    retry_after: Option<Duration>,
+}
 
 impl std::fmt::Display for Throttled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -207,6 +238,19 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
                 let next = next_job(&queue.pending, &queue.busy_hosts, shared.per_host);
                 if let Some(i) = next {
                     let job = queue.pending.remove(i).expect("index from position");
+                    if let Kind::Page(page) = &job.kind
+                        && queue.pages_throttled(&job.host, Instant::now())
+                    {
+                        // Reported back without a request; look for more work.
+                        let skipped = Done::Page {
+                            job: page.clone(),
+                            result: Err(anyhow!("skipped: {} asked us to slow down", job.host)),
+                        };
+                        if tx.send(skipped).is_err() {
+                            return; // nobody is listening any more
+                        }
+                        continue;
+                    }
                     *queue.busy_hosts.entry(job.host.clone()).or_default() += 1;
                     break job;
                 }
@@ -217,7 +261,7 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
             }
         };
         let host = job.host;
-        let mut done = vec![match job.kind {
+        let done = match job.kind {
             Kind::Feed(feed) => Done::Feed {
                 result: catch_unwind(AssertUnwindSafe(|| fetch(fetcher, &feed)))
                     .unwrap_or_else(|_| Err(anyhow!("fetch panicked"))),
@@ -228,9 +272,11 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
                     .unwrap_or_else(|_| Err(anyhow!("fetch panicked"))),
                 job,
             },
-        }];
-        let throttled =
-            matches!(&done[0], Done::Page { result: Err(e), .. } if e.is::<Throttled>());
+        };
+        let throttled = match &done {
+            Done::Page { result: Err(e), .. } => e.downcast_ref::<Throttled>(),
+            _ => None,
+        };
         {
             let mut queue = shared.lock();
             if let Some(n) = queue.busy_hosts.get_mut(&host) {
@@ -239,28 +285,15 @@ fn worker(shared: &Shared, fetcher: &dyn Fetcher, plugins: &Registry, tx: &Sende
                     queue.busy_hosts.remove(&host);
                 }
             }
-            // A host that throttles pages gets no more page requests from
-            // this batch; each dropped page still reports back.
-            if throttled {
-                let (drop, keep): (VecDeque<Job>, VecDeque<Job>) = queue
-                    .pending
-                    .drain(..)
-                    .partition(|j| j.host == host && matches!(j.kind, Kind::Page(_)));
-                queue.pending = keep;
-                done.extend(drop.into_iter().filter_map(|j| match j.kind {
-                    Kind::Page(job) => Some(Done::Page {
-                        job,
-                        result: Err(anyhow!("skipped: {host} asked us to slow down")),
-                    }),
-                    Kind::Feed(_) => None,
-                }));
+            // A host that throttles pages gets no more page requests for a
+            // while; skipped pages still report back.
+            if let Some(t) = throttled {
+                queue.throttle_pages(&host, Instant::now(), t.retry_after);
             }
         }
         shared.changed.notify_all();
-        for d in done {
-            if tx.send(d).is_err() {
-                return; // nobody is listening any more
-            }
+        if tx.send(done).is_err() {
+            return; // nobody is listening any more
         }
     }
 }
@@ -276,7 +309,7 @@ fn page_tags(fetcher: &dyn Fetcher, plugins: &Registry, job: &PageJob) -> Result
     };
     let html = match fetcher.fetch(&request)?.status {
         Status::Ok { body, .. } => String::from_utf8_lossy(&body).into_owned(),
-        Status::Throttled { .. } => return Err(Throttled.into()),
+        Status::Throttled { retry_after } => return Err(Throttled { retry_after }.into()),
         _ => bail!("no page"),
     };
     let mut out = Vec::new();
@@ -1015,6 +1048,26 @@ mod tests {
     }
 
     #[test]
+    fn page_throttling_expires() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        assert!(!q.pages_throttled("a", now));
+        q.throttle_pages("a", now, None);
+        assert!(q.pages_throttled("a", now + PAGE_BACKOFF - Duration::from_secs(1)));
+        assert!(!q.pages_throttled("b", now), "other hosts unaffected");
+        assert!(!q.pages_throttled("a", now + PAGE_BACKOFF));
+        assert!(q.throttled_pages.is_empty(), "expired hosts are forgotten");
+
+        q.throttle_pages("a", now, Some(Duration::from_secs(5)));
+        assert!(
+            !q.pages_throttled("a", now + Duration::from_secs(5)),
+            "Retry-After"
+        );
+        q.throttle_pages("a", now, Some(Duration::from_secs(365 * 24 * 3600)));
+        assert!(!q.pages_throttled("a", now + MAX_PAGE_BACKOFF), "capped");
+    }
+
+    #[test]
     fn a_throttling_host_gets_no_more_pages() {
         let hits = Arc::new(AtomicUsize::new(0));
         let fetcher = {
@@ -1062,6 +1115,13 @@ mod tests {
             2,
             "one request to the slow host, one elsewhere"
         );
+        // Pages queued after the throttled response are skipped too.
+        refresher.spawn_page(job("https://slow.example/later"));
+        assert!(matches!(
+            refresher.recv(),
+            Some(Done::Page { result: Err(_), .. })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
