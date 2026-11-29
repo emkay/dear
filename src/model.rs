@@ -236,8 +236,16 @@ pub struct Stats {
 /// left.
 pub fn tag_name(raw: &str) -> Option<String> {
     let clean = crate::feed::clean_line(raw);
-    let name = clean.trim_start_matches('#').trim().replace(',', " ");
+    let name = clean.trim_start_matches('#').replace(',', " ");
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     (!name.is_empty()).then_some(name)
+}
+
+/// What makes two tag names the same tag: case (ASCII, like the database's
+/// NOCASE) and `-` / `_` versus spaces don't count, so "Machine-Learning"
+/// and "machine learning" are one tag. Matches `TAG_KEY_SQL` in `db.rs`.
+pub fn tag_key(name: &str) -> String {
+    name.replace(['-', '_'], " ").to_ascii_lowercase()
 }
 
 /// Split a comma-separated list of tags, tidying each and dropping
@@ -261,6 +269,12 @@ mod tests {
             vec!["rust", "Tech", "news"]
         );
         assert_eq!(tag_name("  #  "), None);
+        assert_eq!(
+            tag_name(" machine \t learning ").as_deref(),
+            Some("machine learning")
+        );
+        assert_eq!(tag_key("Machine-Learning"), tag_key("machine_learning"));
+        assert_eq!(tag_key("Machine-Learning"), "machine learning");
         assert_eq!(
             tag_name("\u{1b}[31mred\u{7}\u{202e}").as_deref(),
             Some("[31mred")

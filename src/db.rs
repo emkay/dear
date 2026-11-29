@@ -11,7 +11,7 @@ use rusqlite::{
 
 use crate::model::{
     AutoStats, Entry, EntryTag, Feed, FeedSummary, NewEntry, Stats, Suggestion, TagInfo, TagSource,
-    TagState, TagSummary, tag_name,
+    TagState, TagSummary, tag_key, tag_name,
 };
 use crate::tagging::{Subject, plain_text};
 
@@ -164,6 +164,11 @@ WHERE state = 'suggested'
     GROUP BY tag_id
     HAVING COUNT(*) >= 5 AND 2 * SUM(state = 'rejected') > COUNT(*));
 "#,
+    // 15: look tags up by `tag_key` (see `TAG_KEY_SQL`), so "machine-learning"
+    // finds "Machine Learning".
+    r#"
+CREATE INDEX tags_key ON tags (lower(replace(replace(name, '-', ' '), '_', ' ')));
+"#,
 ];
 
 /// Switch to WAL journaling. The switch needs an exclusive lock and SQLite
@@ -186,6 +191,18 @@ pub struct Db {
     conn: Connection,
 }
 
+/// Two tags and how many entries each has, and both (see `Db::tag_pairs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagPair {
+    pub a: String,
+    pub b: String,
+    pub a_entries: i64,
+    pub b_entries: i64,
+    pub both: i64,
+    /// Feeds the shared entries come from.
+    pub feeds: i64,
+}
+
 /// Feeds without a title use their URL, which `record_success` later replaces
 /// with the feed's own title.
 fn title_or_url<'a>(title: &'a str, url: &'a str) -> &'a str {
@@ -200,6 +217,54 @@ const FEED_ORDER: &str = "ORDER BY f.title COLLATE NOCASE, f.id";
 /// Ids of feeds with the tag named `?1` (case-insensitive).
 const FEEDS_WITH_TAG: &str = "SELECT ft.feed_id FROM feed_tags ft \
      JOIN tags t ON t.id = ft.tag_id WHERE t.name = ?1";
+
+/// `model::tag_key` in SQL, for the `tags_key` index (SQLite's `lower` only
+/// folds ASCII, like `tag_key`).
+const TAG_KEY_SQL: &str = "lower(replace(replace(name, '-', ' '), '_', ' '))";
+
+/// The stored tag `name` is the same tag as (see `model::tag_key`), or
+/// `name` itself when there is none yet.
+fn resolve_tag(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT name FROM tags WHERE {TAG_KEY_SQL} = ?1 ORDER BY id LIMIT 1"),
+            [tag_key(name)],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| name.to_string()))
+}
+
+/// Share of feed `feed_id`'s entries whose title or text contains `text`
+/// (as a phrase, stemmed like search), from the search index; 0 for feeds
+/// with fewer than `BOILERPLATE_MIN_ENTRIES` entries.
+fn feed_share(conn: &Connection, feed_id: i64, text: &str) -> rusqlite::Result<f64> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entries WHERE feed_id = ?1",
+        [feed_id],
+        |r| r.get(0),
+    )?;
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if total < BOILERPLATE_MIN_ENTRIES || words.is_empty() {
+        return Ok(0.0);
+    }
+    let phrase = format!("\"{}\"", words.join(" "));
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid \
+         WHERE entries_fts MATCH ?1 AND e.feed_id = ?2",
+        params![phrase, feed_id],
+        |r| r.get(0),
+    )?;
+    Ok(n as f64 / total as f64)
+}
+
+/// Feeds need this many entries before words can be their boilerplate.
+const BOILERPLATE_MIN_ENTRIES: i64 = 10;
+/// A word in more than this share of a feed's entries is its boilerplate.
+const BOILERPLATE_SHARE: f64 = 0.4;
 
 /// Note that the user's tagging changed (see `Db::tag_model_version`).
 fn bump_tag_model(conn: &Connection) -> rusqlite::Result<()> {
@@ -374,6 +439,7 @@ fn add_suggestions(
         let Some(name) = tag_name(&s.tag) else {
             continue;
         };
+        let name = resolve_tag(conn, &name)?;
         conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
         let tag_id: i64 =
             conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
@@ -449,6 +515,8 @@ const ENTRY_SELECT: &str = "SELECT e.id, e.feed_id, f.title AS feed_title, e.gui
 
 const LIFETIME_READ: &str = "lifetime_read";
 const KEYWORD_DOCS: &str = "keyword_docs";
+/// The `keywords::VERSION` the stored frequencies were counted with.
+const TERMS_VERSION: &str = "keyword_terms_version";
 /// Most tag suggestions stored per entry at a time.
 const MAX_SUGGESTIONS: usize = 50;
 const SEARCH_INSERT: &str = "INSERT INTO entries_fts (rowid, title, body) VALUES (?1, ?2, ?3)";
@@ -475,12 +543,32 @@ impl Db {
         let mut db = Self { conn };
         db.migrate().context("migrating the database")?;
         db.index_for_search().context("building the search index")?;
+        db.recount_terms()
+            .context("recounting keyword statistics")?;
         Ok(db)
     }
 
     /// Add entries missing from the search index (on every open; cheap when
     /// none are missing). Under the write lock, so two dear processes don't
     /// both do it.
+    /// Recount keyword document frequencies when `keywords::terms` changed
+    /// since they were counted (see `keywords::VERSION`), so stored counts
+    /// match what new entries add and deleted ones take away.
+    fn recount_terms(&self) -> Result<()> {
+        if self.counter(TERMS_VERSION)? == crate::keywords::VERSION {
+            return Ok(());
+        }
+        if self.keyword_docs()? > 0 {
+            self.rebuild_term_index(crate::keywords::terms)?;
+        }
+        self.conn.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![TERMS_VERSION, crate::keywords::VERSION],
+        )?;
+        Ok(())
+    }
+
     fn index_for_search(&self) -> Result<()> {
         let tx = self.write_tx()?;
         {
@@ -640,6 +728,7 @@ impl Db {
         let tx = self.write_tx()?;
         tx.execute("DELETE FROM feed_tags WHERE feed_id = ?1", [feed_id])?;
         for name in tags.iter().filter_map(|t| tag_name(t)) {
+            let name = resolve_tag(&tx, &name)?;
             tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
             tx.execute(
                 "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
@@ -676,7 +765,9 @@ impl Db {
             None => {
                 tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
             }
-            Some(new) => match id(&new)? {
+            // Renaming onto a name that is the same tag as another (by
+            // `tag_key`) merges into that one.
+            Some(new) => match id(&resolve_tag(&tx, &new)?)? {
                 Some(target) if target != old_id => {
                     tx.execute(
                         "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) \
@@ -895,6 +986,7 @@ impl Db {
             bail!("tag name is empty");
         };
         let tx = self.write_tx()?;
+        let name = resolve_tag(&tx, &name)?;
         tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [&name])?;
         tx.execute(
             "INSERT INTO entry_tags (entry_id, tag_id, state, source) \
@@ -907,17 +999,17 @@ impl Db {
         Ok(())
     }
 
-    /// Re-run `suggest` (rules and keywords) over every stored entry:
-    /// rule, keyword and learned tags the user hasn't decided on (suggested
-    /// or auto) are recomputed; accepted and rejected tags are kept.
+    /// Re-run `suggest` over every stored entry. It gets each entry (with
+    /// its stored categories) and a test for its feed's boilerplate (see
+    /// `is_boilerplate`). Category, rule, keyword and learned tags the user
+    /// hasn't decided on (suggested or auto) are replaced by what it
+    /// returns; accepted and rejected tags are kept.
     /// Returns how many tags were suggested or applied.
-    pub fn retag(&self, suggest: impl Fn(&Subject<'_>) -> Vec<Suggestion>) -> Result<usize> {
+    pub fn retag(
+        &self,
+        suggest: impl Fn(&Subject<'_>, &dyn Fn(&str) -> bool) -> Vec<Suggestion>,
+    ) -> Result<usize> {
         let tx = self.write_tx()?;
-        tx.execute(
-            "DELETE FROM entry_tags WHERE state IN ('suggested', 'auto') \
-             AND source IN ('rule', 'keyword', 'learned')",
-            [],
-        )?;
         let mut work = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -933,6 +1025,7 @@ impl Db {
                     .get::<_, Option<String>>(8)?
                     .map(|c| c.split('\u{1f}').map(str::to_string).collect())
                     .unwrap_or_default();
+                let (entry_id, feed_id): (i64, i64) = (r.get(0)?, r.get(1)?);
                 let (title, content): (String, String) = (r.get(2)?, r.get(3)?);
                 let (link, author): (Option<String>, Option<String>) = (r.get(4)?, r.get(5)?);
                 let (feed_url, feed_title): (String, String) = (r.get(6)?, r.get(7)?);
@@ -945,12 +1038,17 @@ impl Db {
                     feed_title: &feed_title,
                     categories: &categories,
                 };
-                let suggestions = suggest(&subject);
-                if !suggestions.is_empty() {
-                    work.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, suggestions));
-                }
+                let boilerplate = |text: &str| {
+                    feed_share(&tx, feed_id, text).is_ok_and(|s| s > BOILERPLATE_SHARE)
+                };
+                work.push((entry_id, feed_id, suggest(&subject, &boilerplate)));
             }
         }
+        tx.execute(
+            "DELETE FROM entry_tags WHERE state IN ('suggested', 'auto') \
+             AND source IN ('category', 'rule', 'keyword', 'learned')",
+            [],
+        )?;
         let mut added = 0;
         for (entry_id, feed_id, suggestions) in work {
             added += add_suggestions(&tx, entry_id, feed_id, &suggestions)?;
@@ -958,6 +1056,111 @@ impl Db {
         prune_tags(&tx)?;
         tx.commit()?;
         Ok(added)
+    }
+
+    /// Whether `text` is boilerplate of feed `feed_id`: in more than
+    /// `BOILERPLATE_SHARE` of its entries (once it has enough of them).
+    pub fn is_boilerplate(&self, feed_id: i64, text: &str) -> Result<bool> {
+        Ok(feed_share(&self.conn, feed_id, text)? > BOILERPLATE_SHARE)
+    }
+
+    /// How tags occur together, for proposing `[tags.implies]`: for each
+    /// ordered pair `(a, b)` of tags sharing an entry, with `a` on at least
+    /// `min` entries. Entries count for a tag through its feeds or when the
+    /// user tagged them (not automatic tags: they are dear's own guesses).
+    pub fn tag_pairs(&self, min: i64) -> Result<Vec<TagPair>> {
+        let mut stmt = self.conn.prepare(
+            "WITH tagged (tag_id, entry_id) AS ( \
+               SELECT ft.tag_id, e.id FROM feed_tags ft JOIN entries e ON e.feed_id = ft.feed_id \
+               UNION \
+               SELECT tag_id, entry_id FROM entry_tags WHERE state = 'accepted'), \
+             counts AS (SELECT tag_id, COUNT(*) AS n FROM tagged GROUP BY tag_id) \
+             SELECT ta.name, tb.name, ca.n, cb.n, COUNT(*), COUNT(DISTINCT e.feed_id) \
+             FROM tagged a \
+               JOIN tagged b ON b.entry_id = a.entry_id AND b.tag_id != a.tag_id \
+               JOIN entries e ON e.id = a.entry_id \
+               JOIN counts ca ON ca.tag_id = a.tag_id \
+               JOIN counts cb ON cb.tag_id = b.tag_id \
+               JOIN tags ta ON ta.id = a.tag_id \
+               JOIN tags tb ON tb.id = b.tag_id \
+             WHERE ca.n >= ?1 \
+             GROUP BY a.tag_id, b.tag_id \
+             ORDER BY ta.name COLLATE NOCASE, tb.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([min], |r| {
+            Ok(TagPair {
+                a: r.get(0)?,
+                b: r.get(1)?,
+                a_entries: r.get(2)?,
+                b_entries: r.get(3)?,
+                both: r.get(4)?,
+                feeds: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Names of tags in use: on a feed, or on an entry (accepted or
+    /// automatic). Tags only ever suggested or rejected aren't.
+    pub fn tags_in_use(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM tags t WHERE EXISTS (SELECT 1 FROM feed_tags WHERE tag_id = t.id) \
+             OR EXISTS (SELECT 1 FROM entry_tags WHERE tag_id = t.id \
+                        AND state IN ('accepted', 'auto')) \
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Names of every stored tag, oldest first.
+    pub fn tag_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM tags ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Merge tags that are the same by `tag_key` ("Machine Learning" and
+    /// "machine-learning", from before tags were looked up that way) into
+    /// the oldest, and each `(alias, tag)` into its tag. Returns how many
+    /// tags were merged away.
+    pub fn merge_tags<'a>(
+        &self,
+        aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<usize> {
+        let names = self.tag_names()?;
+        let mut first: HashMap<String, &str> = HashMap::new();
+        let mut merges: Vec<(String, String)> = Vec::new();
+        for name in &names {
+            match first.get(&tag_key(name)) {
+                Some(target) => merges.push((name.clone(), target.to_string())),
+                None => {
+                    first.insert(tag_key(name), name);
+                }
+            }
+        }
+        for (alias, tag) in aliases {
+            for name in names.iter().filter(|n| tag_key(n) == alias) {
+                let target = first.get(&tag_key(tag)).copied().unwrap_or(tag);
+                merges.push((name.clone(), target.to_string()));
+            }
+        }
+        let mut n = 0;
+        for (old, new) in merges {
+            if self.tag_exists(&old)? {
+                self.rename_tag(&old, Some(&new))?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn tag_exists(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tags WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?)
     }
 
     /// Names of collapsed tags.
@@ -2092,6 +2295,196 @@ mod tests {
     }
 
     #[test]
+    fn spellings_of_a_tag_are_one_tag() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 2);
+        db.set_feed_tags(f.id, &["Machine Learning".into()])
+            .unwrap();
+        db.set_entry_tag(
+            ids[0],
+            "machine-learning",
+            TagState::Accepted,
+            TagSource::User,
+        )
+        .unwrap();
+        db.suggest_tags(
+            f.id,
+            &[(
+                "1",
+                vec![suggestion("machine_learning", TagSource::Category, false)],
+            )],
+        )
+        .unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["Machine Learning"]);
+        assert!(
+            db.entry_tags(ids[1]).unwrap().is_empty(),
+            "the feed has it already"
+        );
+
+        // Renaming onto another spelling of a tag merges into it.
+        let (g, _) = feed_with_entries(&mut db, "v", 1);
+        db.set_feed_tags(g.id, &["ml".into()]).unwrap();
+        db.rename_tag("ml", Some("MACHINE-learning")).unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["Machine Learning"]);
+        assert_eq!(tags_of(&db, g.id), vec!["Machine Learning"]);
+        // Renaming a tag to another spelling of itself just respells it.
+        db.rename_tag("Machine Learning", Some("machine-learning"))
+            .unwrap();
+        assert_eq!(db.tag_names().unwrap(), vec!["machine-learning"]);
+    }
+
+    #[test]
+    fn merging_old_spellings_and_aliases() {
+        let db = Db::open_in_memory().unwrap();
+        // Stored before tags were looked up by key (as an upgrade would find).
+        db.conn
+            .execute_batch(
+                "INSERT INTO tags (name) VALUES ('Machine Learning'), ('machine-learning'), \
+                 ('js'), ('JavaScript'), ('rustlang');",
+            )
+            .unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO feed_tags (feed_id, tag_id) SELECT ?1, id FROM tags \
+                 WHERE name != 'JavaScript'",
+                [f.id],
+            )
+            .unwrap();
+        let n = db
+            .merge_tags([("js", "javascript"), ("rustlang", "rust")])
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(
+            tags_of(&db, f.id),
+            vec!["JavaScript", "Machine Learning", "rust"]
+        );
+        assert_eq!(
+            db.merge_tags([("js", "javascript")]).unwrap(),
+            0,
+            "idempotent"
+        );
+    }
+
+    #[test]
+    fn tags_in_use_leave_out_suggestions() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 1);
+        db.set_feed_tags(f.id, &["feed".into()]).unwrap();
+        for (tag, state) in [
+            ("kept", TagState::Accepted),
+            ("auto", TagState::Auto),
+            ("maybe", TagState::Suggested),
+            ("no", TagState::Rejected),
+        ] {
+            db.set_entry_tag(ids[0], tag, state, TagSource::Keyword)
+                .unwrap();
+        }
+        assert_eq!(db.tags_in_use().unwrap(), vec!["feed", "kept", "auto"]);
+        assert_eq!(db.tag_names().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn boilerplate_is_common_within_a_feed() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        let entries: Vec<NewEntry> = (0..10)
+            .map(|i| NewEntry {
+                guid: i.to_string(),
+                title: format!("Post {i}"),
+                content: if i < 5 {
+                    "<p>Thanks to our sponsor Acme Widgets</p>".into()
+                } else {
+                    format!("<p>about widgets {i}</p>")
+                },
+                ..Default::default()
+            })
+            .collect();
+        db.insert_entries(f.id, &entries[..9]).unwrap();
+        assert!(
+            !db.is_boilerplate(f.id, "Acme Widgets").unwrap(),
+            "too few entries"
+        );
+        db.insert_entries(f.id, &entries[9..]).unwrap();
+        assert!(db.is_boilerplate(f.id, "Acme Widgets").unwrap(), "5 of 10");
+        assert!(
+            db.is_boilerplate(f.id, "widget").unwrap(),
+            "stemmed like search"
+        );
+        assert!(
+            !db.is_boilerplate(f.id, "sponsor acme widgets thanks")
+                .unwrap(),
+            "a phrase"
+        );
+        assert!(!db.is_boilerplate(f.id, "\"*").unwrap());
+        let g = db.add_feed("v", "t").unwrap();
+        assert!(!db.is_boilerplate(g.id, "Acme").unwrap(), "per feed");
+    }
+
+    #[test]
+    fn keyword_counts_are_redone_when_terms_change() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = db.add_feed("u", "t").unwrap();
+        db.insert_entries(
+            f.id,
+            &[NewEntry {
+                guid: "1".into(),
+                title: "Runtimes".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        // Counted by an older dear, which didn't stem.
+        db.add_documents([[("runtimes".to_string(), 1)].as_slice()])
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM counters WHERE name = ?1", [TERMS_VERSION])
+            .unwrap();
+        db.recount_terms().unwrap();
+        assert!(db.term_dfs(["runtimes"]).unwrap().is_empty());
+        assert_eq!(db.term_dfs(["runtim"]).unwrap()["runtim"], 1);
+        assert_eq!(db.keyword_docs().unwrap(), 1);
+    }
+
+    #[test]
+    fn tags_occurring_together() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (f, ids) = feed_with_entries(&mut db, "u", 3);
+        let (g, more) = feed_with_entries(&mut db, "v", 2);
+        db.set_feed_tags(f.id, &["rust".into()]).unwrap();
+        db.set_feed_tags(g.id, &["rust".into()]).unwrap();
+        for &id in ids.iter().chain(&more[..1]) {
+            db.set_entry_tag(id, "tokio", TagState::Accepted, TagSource::User)
+                .unwrap();
+        }
+        db.set_entry_tag(more[1], "guess", TagState::Auto, TagSource::Keyword)
+            .unwrap();
+        let pairs = db.tag_pairs(4).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                TagPair {
+                    a: "rust".into(),
+                    b: "tokio".into(),
+                    a_entries: 5,
+                    b_entries: 4,
+                    both: 4,
+                    feeds: 2
+                },
+                TagPair {
+                    a: "tokio".into(),
+                    b: "rust".into(),
+                    a_entries: 4,
+                    b_entries: 5,
+                    both: 4,
+                    feeds: 2
+                },
+            ],
+            "automatic tags don't count"
+        );
+    }
+
+    #[test]
     fn tag_list_counts_feeds_and_latest_entry() {
         let mut db = Db::open_in_memory().unwrap();
         let (f, _) = feed_with_entries(&mut db, "u", 1);
@@ -2112,8 +2505,8 @@ mod tests {
     #[test]
     fn upgrading_applies_pending_suggestions() {
         let conn = Connection::open_in_memory().unwrap();
-        // Every migration before the one that added auto tags.
-        let before = MIGRATIONS.len() - 1;
+        // Every migration before the one that added auto tags (14).
+        let before = 13;
         for m in &MIGRATIONS[..before] {
             conn.execute_batch(m).unwrap();
         }
@@ -2302,7 +2695,7 @@ mod tests {
         db.set_entry_tag(id("b"), "lang", TagState::Rejected, TagSource::Rule)
             .unwrap();
 
-        let rule = |subject: &Subject<'_>| {
+        let rule = |subject: &Subject<'_>, _: &dyn Fn(&str) -> bool| {
             let mut out = vec![suggestion("lang", TagSource::Rule, false)];
             if subject.title.contains("Rust") {
                 out.push(suggestion("rust", TagSource::Rule, false));
@@ -2315,7 +2708,7 @@ mod tests {
             "rust + lang on a; b's lang stays rejected"
         );
         assert_eq!(states(&db, id("b")), vec![("lang".into(), "rejected")]);
-        assert_eq!(db.retag(|_| Vec::new()).unwrap(), 0);
+        assert_eq!(db.retag(|_, _| Vec::new()).unwrap(), 0);
         assert!(
             db.entry_tags(id("a")).unwrap().is_empty(),
             "stale rule suggestions go away"

@@ -56,8 +56,10 @@ enum Command {
         #[arg(long)]
         days: Option<u64>,
     },
-    /// Recompute rule and keyword suggestions for all stored entries
+    /// Recompute automatic tags for all stored entries (after changing [tags])
     Retag,
+    /// Propose [tags.implies] and [tags.aliases] from how your tags occur together
+    Implications,
     /// Show read / unread counts
     Stats,
     /// List available plugins
@@ -66,6 +68,73 @@ enum Command {
     Keys,
     /// Print config and database paths
     Paths,
+}
+
+/// Proposals as config to paste, with a comment on each.
+fn format_proposals(proposals: &[dear::tagging::Proposal]) -> String {
+    use dear::tagging::Proposal;
+    let quote = |s: &str| toml_string(s);
+    let mut implies: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut aliases = String::new();
+    for p in proposals {
+        match p {
+            Proposal::Implies {
+                tag,
+                implies: b,
+                both,
+                entries,
+            } => {
+                let note = format!("{b} on {both} of {entries}");
+                match implies.iter_mut().find(|(t, _, _)| t == tag) {
+                    Some((_, list, notes)) => {
+                        list.push(quote(b));
+                        notes.push(note);
+                    }
+                    None => implies.push((tag.clone(), vec![quote(b)], vec![note])),
+                }
+            }
+            Proposal::Alias { a, b, entries } => aliases.push_str(&format!(
+                "# {a} and {b} are on the same {entries} entries\n# {} = [{}]\n",
+                quote(a),
+                quote(b)
+            )),
+        }
+    }
+    let mut out = String::new();
+    if !implies.is_empty() {
+        out.push_str("[tags.implies]\n");
+        for (tag, list, notes) in implies {
+            out.push_str(&format!(
+                "{} = [{}]  # {}\n",
+                quote(&tag),
+                list.join(", "),
+                notes.join(", ")
+            ));
+        }
+    }
+    if !aliases.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("# Maybe the same tag ([tags.aliases]):\n");
+        out.push_str(&aliases);
+    }
+    out
+}
+
+/// `s` as a TOML basic string (tag names come from feeds: escape them).
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Store results as `outstanding` jobs finish on `refresher`, printing a
@@ -103,7 +172,7 @@ fn run(
             }
             // Pages are best effort: a failure to store one (e.g. the TUI
             // holding the write lock) shouldn't stop the feeds still coming.
-            Done::Page { job, result } => match store_page(db, &job, result) {
+            Done::Page { job, result } => match store_page(db, tagger, &job, result) {
                 Ok(n) => page_tags += n,
                 Err(e) => eprintln!(
                     "page {}: {}",
@@ -277,22 +346,39 @@ fn real_main() -> Result<()> {
             }
         }
         Some(Command::Retag) => {
-            if !tagger.has_work() {
-                println!("no [[tags.rules]] and keywords are off; nothing to do");
+            let merged = db.merge_tags(tagger.alias_pairs())?;
+            if merged > 0 {
+                println!("merged {merged} tags into the tags they are the same as");
+            }
+            let (df, docs) = if tagger.uses_terms() {
+                db.rebuild_term_index(dear::keywords::terms)?
             } else {
-                let (df, docs) = db.rebuild_term_index(dear::keywords::terms)?;
-                let lookup = |w: &str| df.get(w).copied().unwrap_or(0);
-                let model = if tagger.max_learned() > 0 {
-                    dear::learn::Model::from_db(&db, lookup, docs)?
-                } else {
-                    dear::learn::Model::default()
-                };
-                let n = db.retag(|s| tagger.retag_suggestions(s, &df, docs, &model))?;
+                Default::default()
+            };
+            let lookup = |w: &str| df.get(w).copied().unwrap_or(0);
+            let model = if tagger.max_learned() > 0 {
+                dear::learn::Model::from_db(&db, lookup, docs)?
+            } else {
+                dear::learn::Model::default()
+            };
+            let known = tagger.known(&db.tags_in_use()?);
+            let n = db.retag(|s, boilerplate| {
+                tagger.retag_suggestions(s, &df, docs, &model, &known, boilerplate)
+            })?;
+            println!(
+                "suggested or applied {n} tags ({docs} entries, {} terms)",
+                df.len()
+            );
+        }
+        Some(Command::Implications) => {
+            let proposals = tagger.propose(&db.tag_pairs(dear::tagging::PROPOSE_MIN_ENTRIES)?);
+            if proposals.is_empty() {
                 println!(
-                    "suggested or applied {n} tags ({docs} entries, {} words)",
-                    df.len()
+                    "no proposals: no tag on {} or more entries is almost always with another",
+                    dear::tagging::PROPOSE_MIN_ENTRIES
                 );
             }
+            print!("{}", format_proposals(&proposals));
         }
         Some(Command::Cleanup { days }) => {
             let days = match days {
@@ -328,4 +414,47 @@ fn real_main() -> Result<()> {
         Some(Command::Plugins | Command::Keys) => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dear::tagging::Proposal;
+
+    #[test]
+    fn proposals_as_config() {
+        let out = format_proposals(&[
+            Proposal::Implies {
+                tag: "tokio".into(),
+                implies: "rust".into(),
+                both: 9,
+                entries: 10,
+            },
+            Proposal::Implies {
+                tag: "tokio".into(),
+                implies: "async".into(),
+                both: 10,
+                entries: 10,
+            },
+            Proposal::Alias {
+                a: "ml".into(),
+                b: "say \"hi\"".into(),
+                entries: 6,
+            },
+        ]);
+        assert_eq!(
+            out,
+            "[tags.implies]\n\
+             \"tokio\" = [\"rust\", \"async\"]  # rust on 9 of 10, async on 10 of 10\n\
+             \n\
+             # Maybe the same tag ([tags.aliases]):\n\
+             # ml and say \"hi\" are on the same 6 entries\n\
+             # \"ml\" = [\"say \\\"hi\\\"\"]\n"
+        );
+        let parsed: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["tags"]["implies"]["tokio"].as_array().unwrap().len(),
+            2
+        );
+    }
 }

@@ -143,16 +143,23 @@ pub struct ThemeColors {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tags {
-    /// Suggest the feed's own `<category>` values as tags.
+    /// Tag entries with the feed's own `<category>` values.
     pub categories: bool,
-    /// Suggest distinctive words from entries as tags.
+    /// Tag entries with distinctive words and phrases.
     pub keywords: bool,
-    /// At most this many keyword suggestions per entry (0 turns them off).
+    /// At most this many keyword tags per entry (0 turns them off).
     pub max_keywords: usize,
-    /// Suggest tags you've used on similar entries.
+    /// Tag entries like similar ones you tagged.
     pub learned: bool,
-    /// At most this many learned suggestions per entry (0 turns them off).
+    /// At most this many learned tags per entry (0 turns them off).
     pub max_learned: usize,
+    /// Tags never applied or suggested automatically (on top of built-in
+    /// junk like "Uncategorized"). Rules and your own tags still apply.
+    pub ignore: Vec<String>,
+    /// `tag = ["other", "names"]`: the other names become `tag`.
+    pub aliases: BTreeMap<String, Vec<String>>,
+    /// `tag = ["more", "tags"]`: an entry with `tag` also gets these.
+    pub implies: BTreeMap<String, Vec<String>>,
     pub rules: Vec<TagRule>,
 }
 
@@ -164,18 +171,33 @@ impl Default for Tags {
             max_keywords: 3,
             learned: true,
             max_learned: 2,
+            ignore: Vec::new(),
+            aliases: BTreeMap::new(),
+            implies: BTreeMap::new(),
             rules: Vec::new(),
         }
     }
 }
 
-/// `[[tags.rules]]`: suggest `tag` for entries where `pattern` (a regex)
-/// matches any of the `match` fields.
+/// `[[tags.rules]]`: tag entries where `pattern` (a regex) or any of `words`
+/// matches the `match` fields, at least `min` times, unless `unless`
+/// matches.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TagRule {
     pub tag: String,
-    pub pattern: String,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Whole words or phrases, ignoring case (instead of `pattern`).
+    #[serde(default)]
+    pub words: Vec<String>,
+    /// A regex that, matching any of the fields, keeps the rule from
+    /// applying.
+    #[serde(default)]
+    pub unless: Option<String>,
+    /// Matches needed, counted over all fields.
+    #[serde(default = "TagRule::default_min")]
+    pub min: usize,
     /// Fields to search: "title", "content", "link", "author", "feed"
     /// (the feed's URL), "category". Defaults to title and content.
     #[serde(default = "TagRule::default_fields", rename = "match")]
@@ -191,6 +213,23 @@ impl TagRule {
 
     fn default_fields() -> Vec<String> {
         vec!["title".into(), "content".into()]
+    }
+
+    fn default_min() -> usize {
+        1
+    }
+
+    /// A rule matching `pattern` in the default fields.
+    pub fn new(tag: &str, pattern: &str) -> Self {
+        Self {
+            tag: tag.into(),
+            pattern: Some(pattern.into()),
+            words: Vec::new(),
+            unless: None,
+            min: 1,
+            fields: Self::default_fields(),
+            accept: false,
+        }
     }
 }
 
@@ -417,6 +456,31 @@ mod tests {
             .replace("# text =", "text =")
             .replace("# link =", "link =");
         Config::parse(&uncommented).unwrap();
+        // And the commented-out tag examples, which must compile too.
+        let mut tags = example.to_string();
+        for key in [
+            "ignore =",
+            "[tags.aliases]",
+            "javascript =",
+            "rust = [",
+            "[tags.implies]",
+            "tokio =",
+            "kubernetes =",
+            "[[tags.rules]]",
+            "tag =",
+            "words =",
+            "min =",
+            "unless =",
+            "pattern =",
+            "match =",
+            "accept =",
+        ] {
+            tags = tags.replace(&format!("# {key}"), key);
+        }
+        let config = Config::parse(&tags).unwrap();
+        assert_eq!(config.tags.rules.len(), 2);
+        assert_eq!(config.tags.aliases["javascript"], ["js", "ecmascript"]);
+        crate::tagging::Tagger::new(&config.tags).unwrap();
     }
 
     #[test]

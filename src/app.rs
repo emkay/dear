@@ -317,6 +317,9 @@ impl App {
     pub fn new(db: Db, plugins: impl Into<Arc<Registry>>, config: Config) -> Result<Self> {
         let keymap = Keymap::new(&config.keys).context("invalid [keys] in config")?;
         let tagger = Tagger::new(&config.tags)?;
+        // Tags stored under an alias (or spelled differently from another)
+        // become the tag they are.
+        db.merge_tags(tagger.alias_pairs())?;
         let theme = Theme::new(&config.ui)?;
         let mut app = Self {
             db,
@@ -629,13 +632,8 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    if !name.trim().is_empty() {
-                        self.db.set_entry_tag(
-                            entry_id,
-                            &name,
-                            TagState::Accepted,
-                            TagSource::User,
-                        )?;
+                    if let Some(name) = self.tagger.canonical(&name) {
+                        self.add_entry_tag(entry_id, &name)?;
                         self.reload()?;
                     }
                     self.mode = Mode::EntryTags {
@@ -703,6 +701,30 @@ impl App {
                     self.mode = Mode::Search(query);
                 }
             },
+        }
+        Ok(())
+    }
+
+    /// Tag an entry with `name` (the user's own), and with what it implies
+    /// (applied automatically, as if a rule had).
+    fn add_entry_tag(&mut self, entry_id: i64, name: &str) -> Result<()> {
+        self.db
+            .set_entry_tag(entry_id, name, TagState::Accepted, TagSource::User)?;
+        let implied: Vec<Suggestion> = self
+            .tagger
+            .implied(name)
+            .into_iter()
+            .map(|tag| Suggestion {
+                tag,
+                source: TagSource::Rule,
+                accept: false,
+            })
+            .collect();
+        if !implied.is_empty()
+            && let Some(entry) = self.db.entry(entry_id)?
+        {
+            self.db
+                .suggest_entry_tags(entry_id, entry.feed_id, &implied)?;
         }
         Ok(())
     }
@@ -1270,7 +1292,7 @@ impl App {
     /// (In the reader, a reload refreshes the open entry's tags and keeps
     /// the scroll position.)
     pub fn apply_page(&mut self, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<()> {
-        if refresh::store_page(&self.db, job, result)? > 0 {
+        if refresh::store_page(&self.db, &self.tagger, job, result)? > 0 {
             self.reload()?;
         }
         Ok(())
@@ -2388,6 +2410,56 @@ mod tests {
         app.handle_key(key('/'));
         type_str(&mut app, "rus");
         assert_eq!(app.entries.len(), 1);
+    }
+
+    #[test]
+    fn added_tags_use_aliases_and_implications() {
+        let db = Db::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config
+            .tags
+            .aliases
+            .insert("rust".into(), vec!["rustlang".into()]);
+        config
+            .tags
+            .implies
+            .insert("tokio".into(), vec!["rust".into()]);
+        let mut app = App::new(db, Registry::default(), config).unwrap();
+        let feed = app.db.add_feed("https://example.com/rss", "").unwrap();
+        app.apply_fetch(&feed, fetched(&feed, SAMPLE_RSS)).unwrap();
+        let id = app.entries[0].id;
+        app.handle_key(key('t'));
+        for name in ["#RustLang", "tokio"] {
+            app.handle_key(key('a'));
+            type_str(&mut app, name);
+            app.handle_key(KeyEvent::from(KeyCode::Enter));
+        }
+        assert_eq!(
+            app.panel_rows(id).unwrap(),
+            vec![
+                PanelRow::Tag("rust".into(), TagSource::User),
+                PanelRow::Tag("tokio".into(), TagSource::User),
+            ],
+            "rust was already there, so tokio's implication changes nothing"
+        );
+
+        let other = app.entries[1].id;
+        app.db
+            .set_entry_tag(other, "tokio", TagState::Accepted, TagSource::User)
+            .unwrap();
+        app.mode = Mode::Normal;
+        app.selected = 1;
+        app.handle_key(key('t'));
+        app.handle_key(key('a'));
+        type_str(&mut app, "TOKIO");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.panel_rows(other).unwrap(),
+            vec![
+                PanelRow::Auto("rust".into(), TagSource::Rule),
+                PanelRow::Tag("tokio".into(), TagSource::User),
+            ]
+        );
     }
 
     #[test]

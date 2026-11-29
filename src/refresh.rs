@@ -461,6 +461,12 @@ pub fn store(
             } else {
                 None
             };
+            let known = if uses_terms && !new_entries.is_empty() {
+                tagger.known(&db.tags_in_use()?)
+            } else {
+                Default::default()
+            };
+            let boilerplate = |text: &str| db.is_boilerplate(feed.id, text).unwrap_or(false);
             // Suggest tags for every listed entry, not just new ones, so
             // entries stored before a rule or category existed catch up.
             // Keywords only for new entries; `dear retag` covers the rest.
@@ -472,16 +478,19 @@ pub fn store(
                 if uses_terms && new_entries.contains(&i) {
                     let df = db.term_dfs(e.terms.iter().map(|(t, _)| t.as_str()))?;
                     let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
-                    let mut more = tagger.keyword_suggestions(&subject, &e.terms, lookup, docs);
+                    s.extend(tagger.keyword_suggestions(
+                        &subject,
+                        &e.terms,
+                        lookup,
+                        docs,
+                        &known,
+                        &boilerplate,
+                    ));
                     if let Some(model) = &model {
-                        more.extend(tagger.learned_suggestions(model, &e.terms, lookup, docs));
-                    }
-                    for k in more {
-                        if !s.iter().any(|x| x.tag.eq_ignore_ascii_case(&k.tag)) {
-                            s.push(k);
-                        }
+                        s.extend(tagger.learned_suggestions(model, &e.terms, lookup, docs));
                     }
                 }
+                let s = tagger.finish(&feed.title, s);
                 if !s.is_empty() {
                     suggestions.push((e.guid.as_str(), s));
                 }
@@ -544,10 +553,17 @@ pub fn store(
 /// Store tags plugins found on an article page. Returns how many were
 /// added; a failed fetch or a since-deleted entry is quietly skipped (pages
 /// are best effort).
-pub fn store_page(db: &Db, job: &PageJob, result: Result<Vec<Suggestion>>) -> Result<usize> {
+pub fn store_page(
+    db: &Db,
+    tagger: &Tagger,
+    job: &PageJob,
+    result: Result<Vec<Suggestion>>,
+) -> Result<usize> {
     let (Ok(suggestions), Some(entry)) = (result, db.entry(job.entry_id)?) else {
         return Ok(0);
     };
+    let feed_title = db.feed(entry.feed_id)?.map(|f| f.title).unwrap_or_default();
+    let suggestions = tagger.finish(&feed_title, suggestions);
     db.suggest_entry_tags(entry.id, entry.feed_id, &suggestions)
 }
 
@@ -740,11 +756,11 @@ mod tests {
             learned: false,
             max_learned: 0,
             rules: vec![crate::config::TagRule {
-                tag: "rust".into(),
-                pattern: "(?i)rust".into(),
                 fields: vec!["title".into()],
                 accept: true,
+                ..crate::config::TagRule::new("rust", "(?i)rust")
             }],
+            ..Default::default()
         };
         let tagger = Tagger::new(&config).unwrap();
         let fetcher =
@@ -945,7 +961,8 @@ mod tests {
         let (df, docs) = db.rebuild_term_index(keywords::terms).unwrap();
         assert_eq!((docs, df.get("tokio").copied()), (27, Some(2)));
         let model = crate::learn::Model::default();
-        db.retag(|s| on.retag_suggestions(s, &df, docs, &model))
+        let known = on.known(&db.tags_in_use().unwrap());
+        db.retag(|s, boilerplate| on.retag_suggestions(s, &df, docs, &model, &known, boilerplate))
             .unwrap();
         let t2 = db
             .entries_for_feed(feed.id)
@@ -1040,7 +1057,10 @@ mod tests {
         let Some(Done::Page { job, result }) = refresher.recv() else {
             panic!("expected a page");
         };
-        assert_eq!(store_page(&db, &job, result).unwrap(), 2);
+        assert_eq!(
+            store_page(&db, &Tagger::default(), &job, result).unwrap(),
+            2
+        );
         let e = db.entry(job.entry_id).unwrap().unwrap();
         assert_eq!(e.tags, vec!["Async", "Tokio"]);
         assert_eq!(
@@ -1048,13 +1068,19 @@ mod tests {
             crate::model::TagSource::Page
         );
         // A failed or stale page is skipped quietly.
-        assert_eq!(store_page(&db, &job, Err(anyhow!("404"))).unwrap(), 0);
+        assert_eq!(
+            store_page(&db, &Tagger::default(), &job, Err(anyhow!("404"))).unwrap(),
+            0
+        );
         let gone = PageJob {
             entry_id: 9999,
             url: "https://x".into(),
             allow_private: false,
         };
-        assert_eq!(store_page(&db, &gone, Ok(Vec::new())).unwrap(), 0);
+        assert_eq!(
+            store_page(&db, &Tagger::default(), &gone, Ok(Vec::new())).unwrap(),
+            0
+        );
     }
 
     #[test]

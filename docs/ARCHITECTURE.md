@@ -1,0 +1,254 @@
+# Architecture
+
+How dear is put together, and how its less obvious parts behave. For using
+dear, see the [README](../README.md) and
+[`config.example.toml`](../config.example.toml).
+
+## Overview
+
+dear is a single binary on a library crate (`src/lib.rs`). The binary
+(`main.rs`) parses the command line; with no command it starts the TUI.
+
+```
+          ┌────────── tui.rs (event loop) ──────────┐
+ keys ──▶ │ app.rs: App (state, key handling)       │ ──▶ ui.rs (draws App)
+          │   refresh_queue / page_queue / open_req │
+          └───────────────┬─────────────────────────┘
+                          │ jobs              ▲ results (channel)
+                          ▼                   │
+               refresh.rs: Refresher (worker threads: fetch + parse)
+                          │
+                   feed.rs: Fetcher (HTTP)
+ db.rs (SQLite) ◀── all writes happen on the main thread
+```
+
+- **`App` does no terminal I/O.** Keys go through `App::handle_key`, which
+  changes state and, for side effects, fills `refresh_queue`, `page_queue`
+  or `open_request`. `tui.rs` drains those (starting fetches, opening the
+  browser), so key handling is unit tested without a terminal.
+- **Workers never touch the database.** `Refresher` runs a fixed pool of
+  threads that fetch and parse feeds (and count each entry's words for
+  keywords). Results come back over a channel and are stored on the main
+  thread by `refresh::store`. The `dear refresh` command uses the same pool.
+- **`ui.rs` only reads `App`**, apart from recording the list height for
+  paging.
+
+## Modules
+
+| Module        | What it does |
+| ------------- | ------------ |
+| `main.rs`     | Command line (`clap`), the non-TUI commands |
+| `tui.rs`      | Event loop: keys, ticks, auto-refresh, cleanup, worker results |
+| `app.rs`      | `App`: views, navigation stack, modes, key handling |
+| `ui.rs`       | Rendering with ratatui |
+| `keys.rs`     | Actions, default bindings, `[keys]` overrides |
+| `theme.rs`    | Styles from `[ui]`: high contrast, `NO_COLOR`, `[ui.theme]` |
+| `config.rs`   | TOML config, paths |
+| `db.rs`       | SQLite schema, migrations, every query |
+| `model.rs`    | Plain data types shared by the others |
+| `feed.rs`     | HTTP (`Fetcher` trait, `ureq`), feed parsing (`feed-rs`) |
+| `refresh.rs`  | Worker pool, per-host limits, backoff, storing results |
+| `opml.rs`     | OPML import / export |
+| `plugin.rs`   | Plugin trait, registry, built-in plugins |
+| `page.rs`     | Tags from an article page's metadata (`page-metadata`) |
+| `tagging.rs`  | `Tagger`: tag sources, rules, aliases, junk, implications |
+| `keywords.rs` | Word and phrase counting, stemming, TF-IDF, vectors |
+| `learn.rs`    | Learned tag profiles (centroids, cosine similarity) |
+
+## Database
+
+One SQLite file (WAL mode; path from `dear paths`). The schema is the list
+of `MIGRATIONS` in `db.rs`; `PRAGMA user_version` records how many have
+run. Migrations only ever get appended, and run under the write lock so two
+dear processes opening the same file don't both migrate.
+
+Main tables:
+
+- `feeds`, `entries` (`archived`, `read`, `starred` flags), and
+  `deleted_entries` (feed + guid of entries cleanup deleted, so a feed still
+  listing them doesn't bring them back).
+- `tags`, `feed_tags` (tags you set on feeds), `entry_tags` (tags on single
+  entries, with a `state` and a `source`; see below).
+- `entries_fts`: an FTS5 index (contentless, Porter stemming) of titles and
+  text, filled from Rust because the HTML is turned into text first.
+- `term_df`: in how many entries each keyword term occurs, for TF-IDF.
+- `counters`: lifetime read count, keyword document count, the version of
+  the keyword counting the stored frequencies came from, and a tag-model
+  version that changes whenever you change tags.
+
+At open, dear indexes any entries missing from the search index, and
+recounts `term_df` if `keywords::VERSION` changed (so the counts match what
+new entries add and deleted ones take away).
+
+## Fetching
+
+dear tries to be a polite client:
+
+- Conditional requests (`If-None-Match` / `If-Modified-Since`), so unchanged
+  feeds cost a `304`.
+- At most `max_concurrent_fetches` requests at once, and
+  `max_fetches_per_host` to any one host.
+- Failures back off (5 minutes, doubling, up to a day); `429` / `503`
+  `Retry-After` is honoured. Auto-refresh skips feeds that are backing off;
+  a manual refresh retries them.
+- `410 Gone` marks a feed gone; it's skipped until you refresh it by hand.
+  Permanent redirects update the stored URL.
+- Requests identify as `dear/<version>`.
+
+Auto-refresh results stay out of the status line unless something happened.
+
+### Article pages
+
+The `page-metadata` plugin asks for each new entry's article page. Links
+come from untrusted feeds, so pages go through the same pool (feeds first,
+one request per host); at most 20 per feed refresh and none on a feed's
+first fetch (its backlog); only the first 2 MB is read; redirects must stay
+on the page's host; a host answering `429` / `503` gets no more page
+requests for a while; and private, loopback and link-local addresses are
+refused (checked on the resolved IP) unless the feed itself is on that host.
+
+## Search
+
+`s` uses FTS5: every word must match, `"quoted words"` are phrases, `word*`
+prefixes; words are stemmed and accents and case ignored, ranked by
+relevance with title matches first. When that finds nothing (text without
+spaces between words, or part of a word), it falls back to a substring
+search over the HTML.
+
+## Tags
+
+A tag is a row in `tags`. Names are tidied (`model::tag_name`), and two
+names are the same tag when their `tag_key` matches: case and `-` / `_`
+versus spaces don't count. New tags are looked up by key (an expression
+index on `tags`), so "machine-learning" lands on an existing "Machine
+Learning". At startup, and in `dear retag`, tags that are the same by key or
+stored under an `[tags.aliases]` name are merged.
+
+Feed tags apply to all of a feed's entries. Entry tags have a `state`:
+
+| state       | meaning |
+| ----------- | ------- |
+| `auto`      | applied by dear; counts as a tag everywhere |
+| `accepted`  | added or kept by you (or an `accept = true` rule) |
+| `suggested` | waiting for you; shown as `~N` |
+| `rejected`  | removed or rejected; never suggested again |
+
+and a `source`: `category`, `rule`, `keyword`, `learned`, `page`, `plugin`
+or `user`.
+
+### Where tags come from
+
+On each refresh, for every entry the feed lists (keywords and learned tags
+only for new entries):
+
+1. **Categories**: the entry's own `<category>` values.
+2. **Rules**: `[[tags.rules]]`, a regex or word list over chosen fields,
+   with `min` and `unless`.
+3. **Plugins**: `Plugin::suggest_tags`, and later `on_page` for article
+   pages.
+4. **Keywords** (`keywords.rs`, below).
+5. **Learned** (`learn.rs`): each tag has a profile, the average TF-IDF
+   vector of up to 100 recent entries with it (tagged by you, or through its
+   feeds if it's on at least two). New entries whose cosine similarity to a
+   profile is at least 0.25 get that tag. A tag needs 3 examples. Automatic
+   tags are not examples, so dear's guesses don't teach it more of the same.
+   Profiles are cached until the tag-model version changes.
+
+`Tagger::finish` then tidies the entry's list: aliases are replaced; junk is
+dropped unless a rule produced it (built-in names like "Uncategorized", your
+`ignore` list, names without letters, the feed's own name, more than 40
+characters or 4 words); duplicates by key merge (an `accept` wins); keywords
+that are part of another of the entry's tags go ("grand theft" beside
+"Grand Theft Auto"); and `[tags.implies]` adds implied tags, transitively,
+with the source of the tag implying them.
+
+### Applied or suggested
+
+`db::may_auto` decides, per tag and entry:
+
+- Muted tags are only suggested.
+- Keywords are applied only when the tag is in use (on a feed, or applied
+  to another entry); otherwise every new word would become a tag.
+- A tag you mostly remove is only suggested: once dear decided it at least
+  5 times (applied it, or suggested it and you decided) and you removed or
+  rejected more than half, judged per feed when that feed has 5 or more and
+  over all feeds otherwise. These counts come from the stored rows
+  (`source != 'user'`, `state != 'suggested'`), so they cover entries still
+  stored.
+
+A tag only moves up (suggested, auto, accepted); a rejection is never
+undone. `dear retag` recomputes the undecided (suggested and auto) category,
+rule, keyword and learned tags of every stored entry.
+
+### Keywords
+
+`keywords::terms` counts an entry's terms when it is fetched:
+
+- Words are split on anything but letters, digits, `+`, `#` and
+  apostrophes; possessives lose their `'s`; words under 3 or over 30
+  characters, numbers and stop words are dropped; the rest are stemmed
+  (Snowball English, so "runtimes" and "runtime" are one term).
+- Weights, in halves: a body word counts 2, a word in a heading, emphasis,
+  link text or the first paragraph 3, a title word 6. Scripts and styles
+  are skipped.
+- Two adjacent kept words form a phrase ("pattern match") when the phrase
+  occurs twice or in the title. Stop words, punctuation and block
+  boundaries break phrases; hyphens don't.
+- At most 300 terms per entry, by count.
+
+`keywords::rank` scores the terms of a new entry once 20 entries are
+counted: count × idf (`ln(docs / df)`), for terms counting at least 4 and in
+2 to a fifth of entries. Terms naming a tag in use score double and may be
+in up to half of all entries; phrases score 1.5×; names (capitalized
+everywhere in the body, at least once mid-sentence) 1.5×. Words in the
+feed's title are skipped.
+
+`Tagger::keyword_suggestions` walks the ranking: it skips terms sharing a
+word with one already picked; spells a term as the tag it names, as a
+longer tag in use if the entry contains that whole name, or else as the
+entry most often writes it (keeping capitals for names); and skips the
+feed's boilerplate, words in more than 40% of a feed's entries (once it has
+10), counted with the search index.
+
+### Implications from your tags
+
+`dear implications` reads `Db::tag_pairs`: for each pair of tags, their
+entries and shared entries (through feed tags and tags you accepted, not
+automatic ones). It proposes `a` implies `b` when `a` has at least 5 entries,
+90% of them have `b`, and the shared entries come from at least two feeds;
+two tags on exactly the same entries are proposed as aliases instead.
+Pairs the config already covers are left out.
+
+## Plugins
+
+Plugins are compiled in and enabled by name (`[plugins] enabled`). Every
+hook has a no-op default:
+
+```rust
+pub trait Plugin: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str { "" }
+    fn on_entries_fetched(&self, feed: &Feed, entries: &mut Vec<NewEntry>) {}
+    fn on_render_entry(&self, entry: &Entry, body: &mut String) {}
+    fn suggest_tags(&self, feed: &Feed, entry: &NewEntry, out: &mut Vec<Suggestion>) {}
+    /// Ask dear to fetch each new entry's page and pass it to `on_page`.
+    fn wants_pages(&self) -> bool { false }
+    fn on_page(&self, url: &str, html: &str, out: &mut Vec<Suggestion>) {}
+}
+```
+
+To add one, implement the trait in `plugin.rs` (or a new module) and add it
+to `plugin::builtin()`. `on_page` runs on a worker thread.
+
+## Cleanup
+
+With `general.delete_read_after_days`, archived, unstarred entries older
+than that (by publish date, else fetch date) are deleted at TUI start,
+hourly while it runs, after `dear refresh`, and by `dear cleanup`. Their
+feed and guid go to `deleted_entries`, and their words leave `term_df`.
+
+## Testing
+
+`cargo nextest run`. Tests use in-memory databases and a `Fetcher` stand-in
+(`FnFetcher`), so nothing touches the network; `App` is driven by key events
+and `ui.rs` renders into ratatui's test backend.

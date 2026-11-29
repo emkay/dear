@@ -1,11 +1,13 @@
-//! Tag suggestions: from the feed's own categories and from the user's
-//! `[[tags.rules]]`. Plugins can add more through `Plugin::suggest_tags`.
+//! Tag suggestions: from the feed's own categories, the user's
+//! `[[tags.rules]]`, keywords and learned profiles. Plugins can add more
+//! through `Plugin::suggest_tags`. `Tagger::finish` then tidies them all:
+//! aliases, junk, duplicates and implications.
 //!
 //! Everything here is offline and deterministic. The database decides which
 //! suggestions are applied automatically and which wait for the user (see
 //! `db::may_auto`); a rule with `accept = true` applies its tag as accepted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Result, anyhow, bail};
@@ -15,11 +17,50 @@ use crate::config::{TagRule, Tags};
 use crate::db::Db;
 use crate::keywords;
 use crate::learn::{EXAMPLES_PER_TAG, Model};
-use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_name};
+use crate::model::{Feed, NewEntry, Suggestion, TagSource, tag_key, tag_name};
+
+/// Categories feeds use for "no category", and other names that say
+/// nothing about an entry. Compared by `tag_key`.
+const JUNK: &[&str] = &[
+    "all",
+    "article",
+    "articles",
+    "blog",
+    "blogs",
+    "default",
+    "featured",
+    "feed",
+    "front page",
+    "frontpage",
+    "general",
+    "home",
+    "latest",
+    "main",
+    "misc",
+    "miscellaneous",
+    "none",
+    "null",
+    "other",
+    "others",
+    "post",
+    "posts",
+    "rss",
+    "top stories",
+    "uncategorised",
+    "uncategorized",
+    "undefined",
+    "untagged",
+];
+
+/// Longer category or keyword names are sentences, not tags.
+const MAX_TAG_CHARS: usize = 40;
+const MAX_TAG_WORDS: usize = 4;
 
 struct Rule {
     tag: String,
     pattern: Regex,
+    unless: Option<Regex>,
+    min: usize,
     fields: Vec<Field>,
     accept: bool,
 }
@@ -60,6 +101,13 @@ impl<'a> Subject<'a> {
     }
 }
 
+/// Tags in use, by the term they'd be as a keyword (see
+/// `keywords::term_key`), with their names: a keyword naming one scores
+/// higher and takes the tag's spelling. Longer names (three words or more)
+/// aren't terms, but a keyword that is part of one becomes that tag when the
+/// entry has the whole name.
+pub type Known = HashMap<String, String>;
+
 pub struct Tagger {
     categories: bool,
     /// Keyword suggestions per entry; 0 when off.
@@ -67,6 +115,12 @@ pub struct Tagger {
     /// Learned suggestions per entry; 0 when off.
     max_learned: usize,
     rules: Vec<Rule>,
+    /// `tag_key` of an alias to the tag it stands for.
+    aliases: HashMap<String, String>,
+    /// `tag_key` of a tag to the tags it implies.
+    implies: HashMap<String, Vec<String>>,
+    /// `tag_key`s of tags never applied automatically.
+    ignore: HashSet<String>,
     /// Learned profiles, and the `Db::tag_model_version` they were built at.
     model: Mutex<Option<(i64, Arc<Model>)>>,
 }
@@ -74,19 +128,12 @@ pub struct Tagger {
 impl Default for Tagger {
     /// The default config: categories, keywords and learning on, no rules.
     fn default() -> Self {
-        let tags = Tags::default();
-        Self {
-            categories: true,
-            max_keywords: tags.max_keywords,
-            max_learned: tags.max_learned,
-            rules: Vec::new(),
-            model: Mutex::new(None),
-        }
+        Self::new(&Tags::default()).expect("the default config is valid")
     }
 }
 
 impl Tagger {
-    /// Compile the config. Errors name the offending rule.
+    /// Compile the config. Errors name the offending rule or alias.
     pub fn new(config: &Tags) -> Result<Self> {
         let rules = config
             .rules
@@ -94,39 +141,208 @@ impl Tagger {
             .enumerate()
             .map(|(i, rule)| compile(rule).map_err(|e| anyhow!("tags.rules[{i}]: {e}")))
             .collect::<Result<_>>()?;
-        let enabled = |on: bool, max: usize| if on { max } else { 0 };
-        Ok(Self {
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        for (tag, names) in &config.aliases {
+            let Some(tag) = tag_name(tag) else {
+                bail!("tags.aliases: empty tag name");
+            };
+            for name in names {
+                let Some(name) = tag_name(name) else { continue };
+                let key = tag_key(&name);
+                if key == tag_key(&tag) {
+                    continue;
+                }
+                if let Some(other) = aliases.insert(key, tag.clone())
+                    && tag_key(&other) != tag_key(&tag)
+                {
+                    bail!("tags.aliases: {name:?} is an alias of both {other:?} and {tag:?}");
+                }
+            }
+        }
+        for tag in aliases.values() {
+            if let Some(target) = aliases.get(&tag_key(tag)) {
+                bail!("tags.aliases: {tag:?} has aliases but is itself an alias of {target:?}");
+            }
+        }
+        let mut tagger = Self {
             categories: config.categories,
-            max_keywords: enabled(config.keywords, config.max_keywords),
-            max_learned: enabled(config.learned, config.max_learned),
+            max_keywords: if config.keywords {
+                config.max_keywords
+            } else {
+                0
+            },
+            max_learned: if config.learned {
+                config.max_learned
+            } else {
+                0
+            },
             rules,
+            aliases,
+            implies: HashMap::new(),
+            ignore: HashSet::new(),
             model: Mutex::new(None),
-        })
+        };
+        // Implications and ignores go by the names aliases lead to.
+        for (tag, implied) in &config.implies {
+            let Some(tag) = tagger.canonical(tag) else {
+                bail!("tags.implies: empty tag name");
+            };
+            let implied: Vec<String> = implied.iter().filter_map(|t| tagger.canonical(t)).collect();
+            tagger
+                .implies
+                .entry(tag_key(&tag))
+                .or_default()
+                .extend(implied);
+        }
+        tagger.ignore = config
+            .ignore
+            .iter()
+            .filter_map(|t| tagger.canonical(t))
+            .map(|t| tag_key(&t))
+            .collect();
+        Ok(tagger)
     }
 
-    /// What `dear retag` recomputes for a stored entry: rule suggestions,
-    /// then keywords and learned tags (given frequencies over `docs`
-    /// entries, and the learned `model`).
+    /// The tag `raw` stands for: tidied (see `tag_name`), and an alias
+    /// replaced by its tag. `None` if nothing is left.
+    pub fn canonical(&self, raw: &str) -> Option<String> {
+        let name = tag_name(raw)?;
+        Some(self.aliases.get(&tag_key(&name)).cloned().unwrap_or(name))
+    }
+
+    /// `(alias, tag)` for each alias in the config, to merge tags already
+    /// stored under an alias.
+    pub fn alias_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.aliases.iter().map(|(a, t)| (a.as_str(), t.as_str()))
+    }
+
+    /// Tags `tag` implies, directly or through others (not `tag` itself).
+    pub fn implied(&self, tag: &str) -> Vec<String> {
+        let mut seen = vec![tag_key(tag)];
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        let mut queue = vec![tag.to_string()];
+        while i < queue.len() {
+            for t in self.implies.get(&tag_key(&queue[i])).into_iter().flatten() {
+                let key = tag_key(t);
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    out.push(t.clone());
+                    queue.push(t.clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Whether `name` says nothing about an entry of the feed titled
+    /// `feed_title`: built-in junk, an `ignore`d tag, a number or date, the
+    /// feed's own name, or too long to be a tag.
+    fn is_junk(&self, name: &str, feed_title: &str) -> bool {
+        let key = tag_key(name);
+        JUNK.binary_search(&key.as_str()).is_ok()
+            || self.ignore.contains(&key)
+            || !name.chars().any(char::is_alphabetic)
+            || key == tag_key(feed_title.trim())
+            || name.chars().count() > MAX_TAG_CHARS
+            || name.split_whitespace().count() > MAX_TAG_WORDS
+    }
+
+    /// Tidy an entry's suggestions before storing them: aliases replaced,
+    /// junk dropped (except from rules, which the user wrote), duplicates
+    /// merged (an `accept` wins), keywords dropped that are part of another
+    /// of the entry's tags ("grand theft" beside "Grand Theft Auto",
+    /// "union" beside "unions"), and implied tags added with the source and
+    /// `accept` of the tag implying them.
+    pub fn finish(&self, feed_title: &str, suggestions: Vec<Suggestion>) -> Vec<Suggestion> {
+        let mut out: Vec<Suggestion> = Vec::new();
+        let add = |out: &mut Vec<Suggestion>, s: Suggestion| match out
+            .iter_mut()
+            .find(|x| tag_key(&x.tag) == tag_key(&s.tag))
+        {
+            Some(x) if s.accept && !x.accept => *x = s,
+            Some(_) => {}
+            None => out.push(s),
+        };
+        for s in suggestions {
+            let Some(tag) = self.canonical(&s.tag) else {
+                continue;
+            };
+            let trusted = matches!(s.source, TagSource::Rule | TagSource::User);
+            if !trusted && self.is_junk(&tag, feed_title) {
+                continue;
+            }
+            add(&mut out, Suggestion { tag, ..s });
+        }
+        let others: Vec<Vec<String>> = out
+            .iter()
+            .filter(|s| s.source != TagSource::Keyword)
+            .map(|s| stems(&s.tag))
+            .collect();
+        out.retain(|s| {
+            let words = stems(&s.tag);
+            s.source != TagSource::Keyword
+                || !others
+                    .iter()
+                    .any(|o| o.windows(words.len()).any(|w| w == words.as_slice()))
+        });
+        let mut i = 0;
+        while i < out.len() {
+            let parent = out[i].clone();
+            for tag in self.implied(&parent.tag) {
+                add(
+                    &mut out,
+                    Suggestion {
+                        tag,
+                        source: parent.source,
+                        accept: parent.accept,
+                    },
+                );
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// `Known` from the names of every stored tag, plus the config's
+    /// aliases (a keyword "js" names the tag "javascript").
+    pub fn known(&self, tag_names: &[String]) -> Known {
+        let mut known = Known::new();
+        for name in tag_names {
+            let name = self.canonical(name).unwrap_or_else(|| name.clone());
+            known.insert(keywords::term_key(&name), name);
+        }
+        for (alias, tag) in &self.aliases {
+            known
+                .entry(keywords::term_key(alias))
+                .or_insert_with(|| tag.clone());
+        }
+        known.retain(|k, _| !k.is_empty());
+        known
+    }
+
+    /// What `dear retag` recomputes for a stored entry: categories (from
+    /// the ones stored), rules, keywords and learned tags (given
+    /// frequencies over `docs` entries, and the learned `model`), finished.
+    #[allow(clippy::too_many_arguments)]
     pub fn retag_suggestions(
         &self,
         subject: &Subject<'_>,
         df: &HashMap<String, u32>,
         docs: u32,
         model: &Model,
+        known: &Known,
+        boilerplate: &dyn Fn(&str) -> bool,
     ) -> Vec<Suggestion> {
-        let mut out = self.rule_suggestions(subject);
+        let mut out = self.suggest(subject);
         if self.uses_terms() {
             let terms = keywords::terms(subject.title, subject.content);
             let lookup = |t: &str| df.get(t).copied().unwrap_or(0);
-            let more = self
-                .keyword_suggestions(subject, &terms, lookup, docs)
-                .into_iter()
-                .chain(self.learned_suggestions(model, &terms, lookup, docs));
-            for s in more {
-                push(&mut out, &s.tag, s.source, false);
-            }
+            out.extend(self.keyword_suggestions(subject, &terms, lookup, docs, known, boilerplate));
+            out.extend(self.learned_suggestions(model, &terms, lookup, docs));
         }
-        out
+        self.finish(subject.feed_title, out)
     }
 
     /// Keyword suggestions per entry; 0 when they are off.
@@ -145,24 +361,91 @@ impl Tagger {
     }
 
     /// Keyword suggestions for an entry with `terms`, given document
-    /// frequencies. Words in the feed's title are skipped: every post of a
-    /// "Rust Blog" mentioning Rust tells you nothing.
+    /// frequencies: the best-ranked terms (see `keywords::rank`), without
+    /// two sharing a word (a phrase beats its words when it ranks higher),
+    /// spelled as the tag they name, else as the entry writes them. Names
+    /// ("Tokio") rank a little higher. A keyword that is part of a longer
+    /// tag in use ("grand theft") is that tag when the entry contains the
+    /// whole name ("Grand Theft Auto VI"). Words in the feed's title are
+    /// skipped (every post of a "Rust Blog" mentioning Rust tells you
+    /// nothing), and so is the feed's `boilerplate`: words in most of its
+    /// entries, like a sign-off or a sponsor.
     pub fn keyword_suggestions(
         &self,
         subject: &Subject<'_>,
         terms: &[(String, u32)],
         df: impl Fn(&str) -> u32,
         docs: u32,
+        known: &Known,
+        boilerplate: &dyn Fn(&str) -> bool,
     ) -> Vec<Suggestion> {
+        if self.max_keywords == 0 {
+            return Vec::new();
+        }
+        let spellings = keywords::surfaces(subject.title, subject.content);
         let exclude: Vec<String> = keywords::words(subject.feed_title).collect();
-        keywords::pick(terms, df, docs, &exclude, self.max_keywords)
-            .into_iter()
-            .map(|tag| Suggestion {
+        let ranked = keywords::rank(
+            terms,
+            df,
+            docs,
+            &exclude,
+            |t| known.contains_key(t),
+            |t| {
+                if spellings.get(t).is_some_and(|s| s.name) {
+                    1.5
+                } else {
+                    1.0
+                }
+            },
+        );
+        // The entry's words, stemmed, to find longer tags in.
+        let text = format!(
+            " {} ",
+            keywords::term_key(&format!(
+                "{} {}",
+                subject.title,
+                plain_text(subject.content)
+            ))
+        );
+        let longer = |term: &str| -> Option<&String> {
+            let words: Vec<&str> = term.split(' ').collect();
+            known
+                .iter()
+                .filter(|(key, _)| key.split(' ').count() > 2)
+                .filter(|(key, _)| {
+                    let k: Vec<&str> = key.split(' ').collect();
+                    k.windows(words.len()).any(|w| w == words.as_slice())
+                        && text.contains(&format!(" {key} "))
+                })
+                .max_by_key(|(key, name)| (key.len(), std::cmp::Reverse(name.as_str())))
+                .map(|(_, name)| name)
+        };
+        let mut used: Vec<&str> = Vec::new();
+        let mut out: Vec<Suggestion> = Vec::new();
+        for term in &ranked {
+            if out.len() == self.max_keywords {
+                break;
+            }
+            if term.split(' ').any(|w| used.contains(&w)) {
+                continue;
+            }
+            let tag = known
+                .get(term)
+                .or_else(|| longer(term))
+                .or_else(|| spellings.get(term).map(|s| &s.text))
+                .unwrap_or(term)
+                .clone();
+            if boilerplate(&tag) || out.iter().any(|s| s.tag == tag) {
+                continue;
+            }
+            used.extend(term.split(' '));
+            out.push(Suggestion {
                 tag,
                 source: TagSource::Keyword,
                 accept: false,
-            })
-            .collect()
+            });
+        }
+        out
     }
 
     /// The learned model, rebuilt from `db` when the user's tags changed
@@ -218,14 +501,9 @@ impl Tagger {
             .collect()
     }
 
-    /// Whether `dear retag` has anything to compute.
-    pub fn has_work(&self) -> bool {
-        !self.rules.is_empty() || self.uses_terms()
-    }
-
     /// Suggestions for an entry: its categories (if enabled) and every rule
     /// that matches. Rules win over categories for the same tag, so their
-    /// `accept` applies.
+    /// `accept` applies. Not finished (see `finish`).
     pub fn suggest(&self, subject: &Subject<'_>) -> Vec<Suggestion> {
         let mut out = self.rule_suggestions(subject);
         if self.categories {
@@ -236,23 +514,109 @@ impl Tagger {
         out
     }
 
-    /// Only the rule suggestions (for `dear retag`).
+    /// Only the rule suggestions.
     pub fn rule_suggestions(&self, subject: &Subject<'_>) -> Vec<Suggestion> {
         let mut out = Vec::new();
-        let mut plain: Option<String> = None;
+        let plain = std::cell::OnceCell::new();
         for rule in &self.rules {
-            let hit = rule.fields.iter().any(|field| match field {
-                Field::Title => rule.pattern.is_match(subject.title),
-                Field::Content => rule
-                    .pattern
-                    .is_match(plain.get_or_insert_with(|| plain_text(subject.content))),
-                Field::Link => subject.link.is_some_and(|l| rule.pattern.is_match(l)),
-                Field::Author => subject.author.is_some_and(|a| rule.pattern.is_match(a)),
-                Field::Feed => rule.pattern.is_match(subject.feed_url),
-                Field::Category => subject.categories.iter().any(|c| rule.pattern.is_match(c)),
-            });
-            if hit {
+            let mut texts: Vec<&str> = Vec::new();
+            for field in &rule.fields {
+                match field {
+                    Field::Title => texts.push(subject.title),
+                    Field::Content => {
+                        texts.push(plain.get_or_init(|| plain_text(subject.content)));
+                    }
+                    Field::Link => texts.extend(subject.link),
+                    Field::Author => texts.extend(subject.author),
+                    Field::Feed => texts.push(subject.feed_url),
+                    Field::Category => texts.extend(subject.categories.iter().map(String::as_str)),
+                }
+            }
+            let mut found = 0;
+            for text in &texts {
+                found += rule.pattern.find_iter(text).take(rule.min - found).count();
+                if found >= rule.min {
+                    break;
+                }
+            }
+            let blocked = || {
+                rule.unless
+                    .as_ref()
+                    .is_some_and(|u| texts.iter().any(|t| u.is_match(t)))
+            };
+            if found >= rule.min && !blocked() {
                 push(&mut out, &rule.tag, TagSource::Rule, rule.accept);
+            }
+        }
+        out
+    }
+}
+
+/// A tag name's words, stemmed.
+fn stems(tag: &str) -> Vec<String> {
+    keywords::term_key(tag)
+        .split(' ')
+        .map(str::to_string)
+        .collect()
+}
+
+/// A proposed `[tags.implies]` or `[tags.aliases]` entry (see `propose`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proposal {
+    /// `tag` is (almost) always with `implies`: on `both` of its `entries`.
+    Implies {
+        tag: String,
+        implies: String,
+        both: i64,
+        entries: i64,
+    },
+    /// Two tags on exactly the same `entries`: maybe one name for one thing.
+    Alias { a: String, b: String, entries: i64 },
+}
+
+/// Entries a tag needs before dear proposes what it implies.
+pub const PROPOSE_MIN_ENTRIES: i64 = 5;
+/// Share of a tag's entries that must have the other tag too.
+const PROPOSE_SHARE: f64 = 0.9;
+
+impl Tagger {
+    /// Proposals from how tags occur together (`Db::tag_pairs`): `a`
+    /// implies `b` when at least 90% of `a`'s entries have `b`, and those
+    /// come from at least two feeds (one feed with both tags says nothing
+    /// about the tags). Tags on exactly the same entries are proposed as
+    /// aliases instead. Pairs the config already covers are left out.
+    pub fn propose(&self, pairs: &[crate::db::TagPair]) -> Vec<Proposal> {
+        let mut out = Vec::new();
+        for p in pairs {
+            let (a, b) = (
+                self.canonical(&p.a).unwrap_or_else(|| p.a.clone()),
+                self.canonical(&p.b).unwrap_or_else(|| p.b.clone()),
+            );
+            if tag_key(&a) == tag_key(&b)
+                || p.a_entries < PROPOSE_MIN_ENTRIES
+                || p.feeds < 2
+                || (p.both as f64) < PROPOSE_SHARE * p.a_entries as f64
+            {
+                continue;
+            }
+            let implied =
+                |x: &str, y: &str| self.implied(x).iter().any(|t| tag_key(t) == tag_key(y));
+            if p.both == p.a_entries && p.both == p.b_entries {
+                // Each pair shows up both ways; propose it once.
+                if a.to_lowercase() < b.to_lowercase() && !implied(&a, &b) && !implied(&b, &a) {
+                    out.push(Proposal::Alias {
+                        a,
+                        b,
+                        entries: p.both,
+                    });
+                }
+            } else if !implied(&a, &b) {
+                out.push(Proposal::Implies {
+                    tag: a,
+                    implies: b,
+                    both: p.both,
+                    entries: p.a_entries,
+                });
             }
         }
         out
@@ -269,11 +633,55 @@ fn push(out: &mut Vec<Suggestion>, tag: &str, source: TagSource, accept: bool) {
     }
 }
 
+/// A regex matching any of `words` as whole words or phrases, ignoring
+/// case and how the words of a phrase are spaced.
+fn words_pattern(words: &[String]) -> Result<String> {
+    let alternatives: Vec<String> = words
+        .iter()
+        .map(|w| w.split_whitespace().map(regex::escape).collect::<Vec<_>>())
+        .filter(|parts| !parts.is_empty())
+        .map(|parts| {
+            let joined = parts.join(r"\s+");
+            // `\b` only where the word starts or ends with a word character
+            // ("C++" ends with `+`).
+            let first = parts[0].chars().next().is_some_and(char::is_alphanumeric);
+            let last = parts[parts.len() - 1]
+                .chars()
+                .last()
+                .is_some_and(char::is_alphanumeric);
+            format!(
+                "{}{joined}{}",
+                if first { r"\b" } else { "" },
+                if last { r"\b" } else { "" }
+            )
+        })
+        .collect();
+    if alternatives.is_empty() {
+        bail!("words is empty");
+    }
+    Ok(format!("(?i)(?:{})", alternatives.join("|")))
+}
+
 fn compile(rule: &TagRule) -> Result<Rule> {
     let Some(tag) = tag_name(&rule.tag) else {
         bail!("tag is empty");
     };
-    let pattern = Regex::new(&rule.pattern).map_err(|e| anyhow!("bad pattern: {e}"))?;
+    let source = match (&rule.pattern, rule.words.is_empty()) {
+        (Some(p), true) => p.clone(),
+        (None, false) => words_pattern(&rule.words)?,
+        (Some(_), false) => bail!("give pattern or words, not both"),
+        (None, true) => bail!("give a pattern or words"),
+    };
+    let pattern = Regex::new(&source).map_err(|e| anyhow!("bad pattern: {e}"))?;
+    let unless = rule
+        .unless
+        .as_deref()
+        .map(Regex::new)
+        .transpose()
+        .map_err(|e| anyhow!("bad unless: {e}"))?;
+    if rule.min == 0 {
+        bail!("min must be at least 1");
+    }
     let fields = rule
         .fields
         .iter()
@@ -296,6 +704,8 @@ fn compile(rule: &TagRule) -> Result<Rule> {
     Ok(Rule {
         tag,
         pattern,
+        unless,
+        min: rule.min,
         fields,
         accept: rule.accept,
     })
@@ -334,10 +744,20 @@ mod tests {
 
     fn rule(tag: &str, pattern: &str, fields: &[&str], accept: bool) -> TagRule {
         TagRule {
-            tag: tag.into(),
-            pattern: pattern.into(),
             fields: fields.iter().map(|f| f.to_string()).collect(),
             accept,
+            ..TagRule::new(tag, pattern)
+        }
+    }
+
+    /// Only rules (no categories, keywords or learning).
+    fn rules_only(rules: Vec<TagRule>) -> Tags {
+        Tags {
+            categories: false,
+            keywords: false,
+            learned: false,
+            rules,
+            ..Tags::default()
         }
     }
 
@@ -359,20 +779,34 @@ mod tests {
             .collect()
     }
 
+    fn names(s: &[Suggestion]) -> Vec<&str> {
+        s.iter().map(|s| s.tag.as_str()).collect()
+    }
+
+    fn suggestion(tag: &str, source: TagSource) -> Suggestion {
+        Suggestion {
+            tag: tag.into(),
+            source,
+            accept: false,
+        }
+    }
+
+    #[test]
+    fn junk_is_sorted() {
+        assert!(JUNK.windows(2).all(|w| w[0] < w[1]), "keep JUNK sorted");
+        assert!(JUNK.iter().all(|w| tag_key(w) == *w));
+    }
+
     #[test]
     fn rules_and_categories() {
         let config = Tags {
             categories: true,
-            keywords: false,
-            max_keywords: 0,
-            learned: false,
-            max_learned: 0,
-            rules: vec![
+            ..rules_only(vec![
                 rule("rust", r"(?i)\brust\b", &["title", "content"], false),
                 rule("releases", "/releases", &["feed"], true),
                 rule("never", "zzz", &["title"], false),
                 rule("Programming", "(?i)code", &["content"], true),
-            ],
+            ])
         };
         let tagger = Tagger::new(&config).unwrap();
         let cats = vec!["Programming".to_string(), "News".to_string()];
@@ -388,47 +822,320 @@ mod tests {
             "a rule beats a category for the same tag"
         );
 
-        let off = Tagger::new(&Tags {
-            categories: false,
-            keywords: false,
-            max_keywords: 0,
-            learned: false,
-            max_learned: 0,
-            rules: vec![],
-        })
-        .unwrap();
+        let off = Tagger::new(&rules_only(vec![])).unwrap();
         assert!(off.suggest(&subject("Rust", "", &cats)).is_empty());
     }
 
     #[test]
     fn content_is_matched_as_text() {
-        let tagger = Tagger::new(&Tags {
-            categories: false,
-            keywords: false,
-            max_keywords: 0,
-            learned: false,
-            max_learned: 0,
-            rules: vec![rule("x", "a & b", &["content"], false)],
-        })
-        .unwrap();
+        let tagger =
+            Tagger::new(&rules_only(vec![rule("x", "a & b", &["content"], false)])).unwrap();
         assert_eq!(
             tagger.suggest(&subject("", "<i>a</i> &amp; b", &[])).len(),
             1
         );
         // Markup itself isn't matched.
-        let href = Tagger::new(&Tags {
-            categories: false,
-            keywords: false,
-            max_keywords: 0,
-            learned: false,
-            max_learned: 0,
-            rules: vec![rule("x", "href", &["content"], false)],
-        })
-        .unwrap();
+        let href = Tagger::new(&rules_only(vec![rule("x", "href", &["content"], false)])).unwrap();
         assert!(
             href.suggest(&subject("", r#"<a href="/x">link</a>"#, &[]))
                 .is_empty()
         );
         assert_eq!(plain_text("<p>a&nbsp;b</p>\n<p>c</p>"), "a b c");
+    }
+
+    #[test]
+    fn rules_with_words_min_and_unless() {
+        let words = |list: &[&str]| TagRule {
+            pattern: None,
+            words: list.iter().map(|w| w.to_string()).collect(),
+            ..TagRule::new("t", "")
+        };
+        let tagger = |r: TagRule| Tagger::new(&rules_only(vec![r])).unwrap();
+        let hit =
+            |t: &Tagger, title: &str, body: &str| !t.suggest(&subject(title, body, &[])).is_empty();
+
+        let async_rt = tagger(words(&["tokio", "async std"]));
+        assert!(hit(&async_rt, "Tokio 2", ""));
+        assert!(
+            hit(&async_rt, "", "<p>moving to async\n std</p>"),
+            "phrases, any spacing"
+        );
+        assert!(!hit(&async_rt, "tokiosaurus", ""), "whole words");
+        let cpp = tagger(words(&["C++"]));
+        assert!(hit(&cpp, "Modern C++ tricks", ""));
+        assert!(!hit(&cpp, "C+", ""));
+
+        let twice = tagger(TagRule {
+            min: 2,
+            ..words(&["rust"])
+        });
+        assert!(!hit(&twice, "Rust", "<p>about crabs</p>"));
+        assert!(
+            hit(&twice, "Rust", "<p>more rust</p>"),
+            "counted over all fields"
+        );
+
+        let not_games = tagger(TagRule {
+            unless: Some("(?i)video game".into()),
+            ..words(&["rust"])
+        });
+        assert!(hit(&not_games, "Rust 2.0", ""));
+        assert!(!hit(&not_games, "Rust, the video game", ""));
+
+        for (bad, why) in [
+            (
+                TagRule {
+                    pattern: None,
+                    ..TagRule::new("t", "")
+                },
+                "a pattern or words",
+            ),
+            (
+                TagRule {
+                    words: vec!["x".into()],
+                    ..TagRule::new("t", "x")
+                },
+                "not both",
+            ),
+            (
+                TagRule {
+                    min: 0,
+                    ..TagRule::new("t", "x")
+                },
+                "min",
+            ),
+            (
+                TagRule {
+                    unless: Some("(".into()),
+                    ..TagRule::new("t", "x")
+                },
+                "bad unless",
+            ),
+        ] {
+            let err = Tagger::new(&rules_only(vec![bad])).err().unwrap();
+            assert!(format!("{err:#}").contains(why), "{err:#}");
+        }
+    }
+
+    fn aliases(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect()
+    }
+
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn finishing_applies_aliases_junk_and_implications() {
+        let tagger = Tagger::new(&Tags {
+            aliases: aliases(&[("javascript", &["JS", "ecmascript"])]),
+            implies: aliases(&[("tokio", &["rust", "async"]), ("async", &["concurrency"])]),
+            ignore: vec!["sponsored".into()],
+            ..Tags::default()
+        })
+        .unwrap();
+        let s = tagger.finish(
+            "The Weekly",
+            vec![
+                suggestion("js", TagSource::Category),
+                suggestion("JavaScript", TagSource::Keyword), // the same tag
+                suggestion("Uncategorized", TagSource::Category),
+                suggestion("Sponsored", TagSource::Page),
+                suggestion("the weekly", TagSource::Category), // the feed's name
+                suggestion("2024", TagSource::Category),
+                suggestion("a b c d e", TagSource::Category),
+                Suggestion {
+                    accept: true,
+                    ..suggestion("tokio", TagSource::Rule)
+                },
+                suggestion("misc", TagSource::Rule), // rules are the user's
+                suggestion("Grand Theft Auto", TagSource::Category),
+                suggestion("grand theft", TagSource::Keyword), // part of it
+                suggestion("autos", TagSource::Keyword),       // "auto", stemmed
+                suggestion("theft ring", TagSource::Keyword),  // not part of it
+            ],
+        );
+        assert_eq!(
+            tags(&s),
+            vec![
+                ("javascript".into(), "category", false),
+                ("tokio".into(), "rule", true),
+                ("misc".into(), "rule", false),
+                ("Grand Theft Auto".into(), "category", false),
+                ("theft ring".into(), "keyword", false),
+                ("rust".into(), "rule", true),
+                ("async".into(), "rule", true),
+                ("concurrency".into(), "rule", true),
+            ]
+        );
+        assert_eq!(
+            tagger.canonical(" #Ecmascript ").as_deref(),
+            Some("javascript")
+        );
+        assert_eq!(
+            tagger.implied("Tokio"),
+            vec!["rust", "async", "concurrency"]
+        );
+        assert!(tagger.implied("rust").is_empty());
+
+        // Implications go by the tag an alias names, and loops end.
+        let looped = Tagger::new(&Tags {
+            aliases: aliases(&[("rust", &["rustlang"])]),
+            implies: aliases(&[("rustlang", &["systems"]), ("systems", &["rust"])]),
+            ..Tags::default()
+        })
+        .unwrap();
+        assert_eq!(looped.implied("rust"), vec!["systems"]);
+    }
+
+    #[test]
+    fn bad_aliases() {
+        let err = |a: &[(&str, &[&str])]| {
+            Tagger::new(&Tags {
+                aliases: aliases(a),
+                ..Tags::default()
+            })
+            .err()
+            .map(|e| e.to_string())
+        };
+        assert!(
+            err(&[("a", &["x"]), ("b", &["X"])])
+                .unwrap()
+                .contains("both")
+        );
+        assert!(
+            err(&[("a", &["b"]), ("b", &["c"])])
+                .unwrap()
+                .contains("itself an alias")
+        );
+        assert_eq!(
+            err(&[("rust", &["Rust", "rust-lang"])]),
+            None,
+            "own name is ignored"
+        );
+    }
+
+    #[test]
+    fn known_tags() {
+        let tagger = Tagger::new(&Tags {
+            aliases: aliases(&[("javascript", &["js"])]),
+            ..Tags::default()
+        })
+        .unwrap();
+        let known = tagger.known(&[
+            "Machine Learning".into(),
+            "rust".into(),
+            "a very long tag".into(),
+        ]);
+        assert_eq!(known["machin learn"], "Machine Learning");
+        assert_eq!(known["js"], "javascript");
+        assert_eq!(known["rust"], "rust");
+        assert_eq!(known["a veri long tag"], "a very long tag");
+    }
+
+    /// A corpus where everything but `words` is common.
+    fn df_for<'a>(rare: &'a [&'a str]) -> impl Fn(&str) -> u32 + 'a {
+        move |t: &str| if rare.contains(&t) { 3 } else { 90 }
+    }
+
+    #[test]
+    fn keyword_phrases_names_and_spelling() {
+        let tagger = Tagger::default();
+        let title = "Pattern matching in practice";
+        let body = "<p>We use pattern matching a lot. Pattern matching beats \
+                    if chains.</p><p>The Linux Foundation said so. Ask the Linux \
+                    Foundation.</p><p>Also Kubernetes and kubernetes.</p>";
+        let s = subject(title, body, &[]);
+        let terms = keywords::terms(title, body);
+        let rare = [
+            "pattern match",
+            "pattern",
+            "match",
+            "linux foundat",
+            "linux",
+            "foundat",
+        ];
+        let none: &dyn Fn(&str) -> bool = &|_| false;
+        let got = tagger.keyword_suggestions(&s, &terms, df_for(&rare), 100, &Known::new(), none);
+        assert_eq!(
+            names(&got),
+            vec!["pattern matching", "Linux Foundation"],
+            "phrases beat their words, names keep their capitals"
+        );
+
+        // A known tag takes its own spelling and ranks first.
+        let known = tagger.known(&["Kubernetes".into(), "K8s".into()]);
+        let rare = ["pattern match", "kubernet"];
+        let got = tagger.keyword_suggestions(&s, &terms, df_for(&rare), 100, &known, none);
+        assert!(names(&got).contains(&"Kubernetes"), "{got:?}");
+
+        // Part of a longer tag in use is that tag, if the entry has all of it.
+        let known = tagger.known(&[
+            "Pattern Matching Rules".into(),
+            "Linux Foundation Hub".into(),
+        ]);
+        let rare = ["pattern match", "linux foundat"];
+        let got = tagger.keyword_suggestions(&s, &terms, df_for(&rare), 100, &known, none);
+        assert_eq!(
+            names(&got),
+            vec!["pattern matching", "Linux Foundation"],
+            "not in the text"
+        );
+        let body = format!("{body}<p>pattern matching rules!</p>");
+        let s2 = subject(title, &body, &[]);
+        let terms2 = keywords::terms(title, &body);
+        let got = tagger.keyword_suggestions(&s2, &terms2, df_for(&rare), 100, &known, none);
+        assert_eq!(names(&got)[0], "Pattern Matching Rules");
+        let known = tagger.known(&["Kubernetes".into()]);
+
+        // The feed's boilerplate is skipped.
+        let boiler: &dyn Fn(&str) -> bool = &|t| t == "pattern matching";
+        let got = tagger.keyword_suggestions(&s, &terms, df_for(&rare), 100, &known, boiler);
+        assert!(!names(&got).contains(&"pattern matching"), "{got:?}");
+    }
+
+    #[test]
+    fn proposals() {
+        use crate::db::TagPair;
+        let pair = |a: &str, b: &str, na, nb, both, feeds| TagPair {
+            a: a.into(),
+            b: b.into(),
+            a_entries: na,
+            b_entries: nb,
+            both,
+            feeds,
+        };
+        let tagger = Tagger::new(&Tags {
+            implies: aliases(&[("serde", &["rust"])]),
+            ..Tags::default()
+        })
+        .unwrap();
+        let got = tagger.propose(&[
+            pair("tokio", "rust", 10, 40, 10, 3),
+            pair("rust", "tokio", 40, 10, 10, 3), // rust doesn't imply tokio
+            pair("axum", "rust", 5, 40, 4, 2),    // 80%: not enough
+            pair("ml", "machine learning", 6, 6, 6, 2),
+            pair("machine learning", "ml", 6, 6, 6, 2),
+            pair("serde", "rust", 9, 40, 9, 3), // already configured
+            pair("Tech", "Programming", 50, 50, 50, 1), // one feed
+            pair("few", "rust", 4, 40, 4, 2),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                Proposal::Implies {
+                    tag: "tokio".into(),
+                    implies: "rust".into(),
+                    both: 10,
+                    entries: 10
+                },
+                Proposal::Alias {
+                    a: "machine learning".into(),
+                    b: "ml".into(),
+                    entries: 6
+                },
+            ]
+        );
     }
 }

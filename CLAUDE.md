@@ -1,6 +1,6 @@
 # dear
 
-Rust TUI RSS reader (ratatui + SQLite via rusqlite + TOML config). See README.md for layout.
+Rust TUI RSS reader (ratatui + SQLite via rusqlite + TOML config). See docs/ARCHITECTURE.md for layout and how it works.
 
 - Run tests with `cargo nextest run` (not `cargo test`).
 - Keep `cargo clippy --all-targets -- -D warnings` clean and run `cargo fmt` after every change.

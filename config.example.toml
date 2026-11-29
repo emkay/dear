@@ -51,14 +51,16 @@ enabled = ["strip-tracking", "reading-time"]
 [tags]
 # Tags are applied automatically; `t` on an entry keeps or removes them. Tags
 # you mostly remove, muted tags and keywords that aren't a tag yet are only
-# suggested.
+# suggested. Run `dear retag` after changing anything here to apply it to
+# stored entries.
 #
 # Tag entries with their own <category> values.
 categories = true
-# Tag entries with distinctive words (frequent in the entry, rare across your
-# other entries; English stop words dropped). Words that aren't a tag yet are
-# only suggested. Starts once 20 entries are
-# stored; `dear retag` backfills older entries.
+# Tag entries with distinctive words and two-word phrases (frequent in the
+# entry, rare across your other entries). Words are stemmed; words in titles,
+# headings, links and the first paragraph count more; words a feed uses in
+# most of its posts are skipped. Keywords naming a tag you use are preferred
+# and applied; others are only suggested. Starts once 20 entries are stored.
 keywords = true
 max_keywords = 3
 # Tag entries like similar ones you tagged: each tag learns a profile from
@@ -66,15 +68,35 @@ max_keywords = 3
 # more), once it has 3 examples.
 learned = true
 max_learned = 2
+# Never apply or suggest these (on top of built-in junk like "Uncategorized",
+# numbers, and a feed's own name). Your own tags and rules still apply.
+# ignore = ["sponsored", "podcast"]
 
-# Rules apply a tag when a regex matches. `match` picks the fields: title,
-# content (as plain text), link, author, feed (the feed's URL), category.
-# Defaults to title and content. `accept = true` applies the tag as if you had
-# added it yourself (it's learned from, and never demoted).
-# Run `dear retag` after changing rules to apply them to stored entries.
+# Other names for a tag. They become the tag everywhere: on new entries, when
+# you type them, and (at startup) on tags already stored under them. Case and
+# `-` / `_` versus spaces never matter ("Machine-Learning" is "machine
+# learning") and need no alias.
+# [tags.aliases]
+# javascript = ["js", "ecmascript"]
+# rust = ["rustlang"]
+
+# Tags that bring others along: an entry tagged tokio also gets rust and async.
+# `dear implications` proposes some from how your tags occur together.
+# [tags.implies]
+# tokio = ["rust", "async"]
+# kubernetes = ["containers"]
+
+# Rules apply a tag when a regex `pattern`, or any of `words` (whole words or
+# phrases, any case), matches. `match` picks the fields: title, content (as
+# plain text), link, author, feed (the feed's URL), category; defaults to
+# title and content. `min` is how many matches are needed (default 1), and
+# `unless` is a regex that stops the rule. `accept = true` applies the tag as
+# if you had added it yourself (it's learned from, and never demoted).
 # [[tags.rules]]
 # tag = "rust"
-# pattern = '(?i)\brust\b'
+# words = ["rust", "cargo", "rustc"]
+# min = 2
+# unless = "(?i)video game"
 #
 # [[tags.rules]]
 # tag = "release"
