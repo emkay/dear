@@ -244,18 +244,37 @@ pub fn tag_name(raw: &str) -> Option<String> {
 /// What makes two tag names the same tag: case (ASCII, like the database's
 /// NOCASE), `-` / `_` versus spaces, and the plural of the last word don't
 /// count, so "Machine-Learning" and "machine learning" are one tag, and so
-/// are "Video Games" and "video game". Stored in `tags.key`; bump
-/// `TAG_KEY_VERSION` when this changes.
+/// are "Video Games" and "video game", and "APIs" and "API". Stored in
+/// `tags.key`; bump `TAG_KEY_VERSION` when this changes.
 pub fn tag_key(name: &str) -> String {
-    let lower = name.replace(['-', '_'], " ").to_ascii_lowercase();
-    let mut words: Vec<&str> = lower.split_whitespace().collect();
-    let last = words.pop().map(singular).unwrap_or_default();
-    words.push(&last);
-    words.join(" ")
+    let spaced = name.replace(['-', '_'], " ");
+    let mut words: Vec<&str> = spaced.split_whitespace().collect();
+    let last = words
+        .pop()
+        .map(|w| match acronym_plural(w) {
+            Some(acronym) => acronym.to_ascii_lowercase(),
+            None => singular(&w.to_ascii_lowercase()),
+        })
+        .unwrap_or_default();
+    let mut key: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    key.push(last);
+    key.join(" ")
 }
 
 /// Changes whenever `tag_key` does, so stored keys are recomputed.
-pub const TAG_KEY_VERSION: i64 = 1;
+pub const TAG_KEY_VERSION: i64 = 2;
+
+/// "APIs" is the plural of "API": capitals (two or more) and a lowercase
+/// s. Told apart by case, so "analysis" and "basis" are left alone.
+fn acronym_plural(word: &str) -> Option<&str> {
+    let acronym = word.strip_suffix('s')?;
+    (acronym.len() >= 2
+        && acronym
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && acronym.bytes().any(|b| b.is_ascii_uppercase()))
+    .then_some(acronym)
+}
 
 /// A key both the singular and plural of an English noun map to: "games"
 /// and "game" give "game", "stories" and "story" "story", "movies" and
@@ -349,6 +368,12 @@ mod tests {
             ("classes", "class"),
             ("licenses", "license"),
             ("sizes", "size"),
+            ("APIs", "API"),
+            ("REST APIs", "rest api"),
+            ("URLs", "url"),
+            ("IDEs", "IDE"),
+            ("CDs", "cd"),
+            ("MP3s", "mp3"),
             ("data centers", "Data-Center"),
         ];
         for (a, b) in same {
@@ -363,6 +388,9 @@ mod tests {
             ("bus", "bu"),
             ("games night", "game night"), // only the last word
             ("café", "cafés"),
+            ("AWS", "AW"), // capital S: not a plural
+            ("iOS", "io"),
+            ("Ss", "s"),
         ];
         for (a, b) in different {
             assert_ne!(tag_key(a), tag_key(b), "{a} / {b}");

@@ -122,7 +122,9 @@ names are the same tag when their `tag_key` matches: case, `-` / `_` versus
 spaces, and the plural of the last word don't count ("Video Games" is
 "video game", "stories" is "story"). The plural rule is deliberately
 cautious: plain ASCII words of four letters or more, and not words that
-only end in s ("news", "series", "status", "analysis", "class"). The key is
+only end in s ("news", "series", "status", "analysis", "class"). Acronyms
+with a lowercase s are plurals too ("APIs" is "API"), told apart by case.
+The key is
 stored in `tags.key` (SQL can't compute it), filled in at open for tags
 without one, and recomputed when `TAG_KEY_VERSION` changes. Tags are looked
 up by key, so "machine-learning" or "Machine Learnings" lands on an existing
