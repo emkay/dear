@@ -97,6 +97,8 @@ pub struct Ui {
     pub high_contrast: bool,
     /// Use colours. Unset follows `NO_COLOR` (see `resolve_colors`).
     pub colors: Option<bool>,
+    /// Make links in the reader clickable (OSC 8 terminal hyperlinks).
+    pub hyperlinks: bool,
     /// Per-role colour overrides.
     pub theme: ThemeColors,
 }
@@ -119,6 +121,7 @@ impl Default for Ui {
             line_spacing: 1,
             high_contrast: false,
             colors: None,
+            hyperlinks: true,
             theme: ThemeColors::default(),
         }
     }

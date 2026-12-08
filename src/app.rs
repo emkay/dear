@@ -276,8 +276,29 @@ pub struct FeedForm {
 /// An action that asks for confirmation first.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirmable {
-    DeleteFeed { feed_id: i64, title: String },
-    Archive { entry_ids: Vec<i64> },
+    DeleteFeed {
+        feed_id: i64,
+        title: String,
+    },
+    Archive {
+        entry_ids: Vec<i64>,
+    },
+    MergeTags {
+        sources: Vec<String>,
+        target: String,
+    },
+}
+
+/// A link the reader drew, for the event loop to make clickable in the
+/// terminal (OSC 8). A link wrapped over several rows has one per row,
+/// sharing `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub id: usize,
+    pub url: String,
 }
 
 /// What a one-line prompt is for.
@@ -384,6 +405,9 @@ pub struct App {
     /// The Tags tab's rows (filtered and sorted), loaded only on that tab.
     pub tags: Vec<TagInfo>,
     pub tag_sort: TagSort,
+    /// Tags marked on the Tags tab to merge into the one picked next, in
+    /// the order marked. Cleared when leaving the tab.
+    pub merging: Vec<String>,
     /// The current view's data as loaded, before the filter: typing a
     /// filter narrows this without going back to the database.
     loaded: Loaded,
@@ -415,6 +439,8 @@ pub struct App {
     /// list only scrolls when the cursor would leave the screen. Reset
     /// when the view changes.
     pub list_offset: Cell<usize>,
+    /// Links on screen, recorded by the UI on each draw.
+    pub hyperlinks: Vec<Hyperlink>,
 }
 
 impl App {
@@ -441,6 +467,7 @@ impl App {
             rows: Vec::new(),
             tags: Vec::new(),
             tag_sort: TagSort::default(),
+            merging: Vec::new(),
             loaded: Loaded::default(),
             stale: false,
             entries: Vec::new(),
@@ -456,6 +483,7 @@ impl App {
             open_request: None,
             page_size: 10,
             list_offset: Cell::new(0),
+            hyperlinks: Vec::new(),
         };
         app.load(None)?;
         Ok(app)
@@ -596,9 +624,13 @@ impl App {
         Ok(())
     }
 
-    fn render_entry(&self, entry: &Entry) -> String {
+    pub(crate) fn render_entry(&self, entry: &Entry) -> String {
         let width = usize::from(self.config.ui.reader_width.max(20));
-        let mut body = html2text::from_read(entry.content.as_bytes(), width)
+        // Footnote URLs stay whole, so they read (and copy) as one link;
+        // the reader wraps them.
+        let mut body = html2text::config::plain()
+            .no_link_wrapping()
+            .string_from_read(entry.content.as_bytes(), width)
             .unwrap_or_else(|_| entry.content.clone());
         self.plugins.render_entry(entry, &mut body);
         body
@@ -659,6 +691,7 @@ impl App {
         if !matches!(view, View::Reader { .. }) {
             self.filter.clear();
         }
+        self.merging.clear();
         self.cursors.push(cursor);
         self.stack.push(view);
         self.scroll = 0;
@@ -688,6 +721,7 @@ impl App {
     }
 
     fn switch_root(&mut self, view: View) -> Result<()> {
+        self.merging.clear();
         self.stack = vec![view];
         self.cursors.clear();
         self.list_offset.set(0);
@@ -970,6 +1004,12 @@ impl App {
                 self.status = Some(format!("archived {} entries", entry_ids.len()));
                 self.reload()?;
             }
+            Confirmable::MergeTags { sources, target } => {
+                self.db.merge_tags_into(&sources, &target)?;
+                self.merging.clear();
+                self.status = Some(format!("merged {} into {target}", sources.join(", ")));
+                self.load(Some(Key::Tag(target)))?;
+            }
         }
         Ok(())
     }
@@ -1035,6 +1075,12 @@ impl App {
                     self.should_quit = true;
                 }
             }
+            Action::Back if !self.merging.is_empty() => {
+                self.merging.clear();
+                self.status = Some("merge cancelled".into());
+            }
+            Action::Open if !self.merging.is_empty() => self.merge_into_selected(),
+            Action::MergeTag => self.mark_for_merge(),
             Action::Back if !in_reader && !self.filter.is_empty() => {
                 self.filter.clear();
                 self.reload()?;
@@ -1192,6 +1238,47 @@ impl App {
             ),
         });
         self.reload()
+    }
+
+    /// Mark or unmark the tag under the cursor (Tags tab only) for merging.
+    fn mark_for_merge(&mut self) {
+        if self.view() != &View::Tags {
+            return;
+        }
+        let Some(name) = self.selected_tag() else {
+            return;
+        };
+        match self.merging.iter().position(|t| *t == name) {
+            Some(i) => {
+                self.merging.remove(i);
+            }
+            None => self.merging.push(name),
+        }
+    }
+
+    /// Ask to merge the marked tags into the one under the cursor.
+    fn merge_into_selected(&mut self) {
+        let Some(target) = self.selected_tag() else {
+            return;
+        };
+        let sources: Vec<String> = self
+            .merging
+            .iter()
+            .filter(|t| **t != target)
+            .cloned()
+            .collect();
+        if sources.is_empty() {
+            self.status = Some(format!("move to the tag to merge {target} into"));
+            return;
+        }
+        let names = match sources.len() {
+            1..=3 => sources.join(", "),
+            n => format!("{} and {} more", sources[..2].join(", "), n - 2),
+        };
+        self.mode = Mode::Confirm {
+            prompt: format!("Merge {names} into {target}?"),
+            action: Confirmable::MergeTags { sources, target },
+        };
     }
 
     /// Rename the tag under the cursor, or edit the current feed.
@@ -2735,6 +2822,59 @@ mod tests {
                 PanelRow::Tag("tokio".into(), TagSource::User),
             ]
         );
+    }
+
+    #[test]
+    fn tags_tab_merges_marked_tags() {
+        let (mut app, feed, _) = app_with_auto_tags();
+        app.db.set_feed_tags(feed.id, &["Tech".into()]).unwrap();
+        app.handle_key(key('4'));
+        let names = |app: &App| -> Vec<String> {
+            app.tags.iter().map(|t| t.summary.name.clone()).collect()
+        };
+        assert_eq!(names(&app), vec!["news", "rust", "Tech"]);
+
+        // Mark news and rust, unmark and re-mark rust.
+        app.selected = 0;
+        app.handle_key(key('c'));
+        app.handle_key(key('j'));
+        app.handle_key(key('c'));
+        app.handle_key(key('c'));
+        assert_eq!(app.merging, vec!["news"]);
+        app.handle_key(key('c'));
+        assert_eq!(app.merging, vec!["news", "rust"]);
+
+        // Enter on a marked tag merges the others into it; Esc cancels.
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(&app.mode, Mode::Confirm { action: Confirmable::MergeTags { sources, target }, .. }
+                if sources == &["news"] && target == "rust"),
+            "{:?}",
+            app.mode
+        );
+        app.handle_key(key('n'));
+        assert_eq!(app.view(), &View::Tags, "Enter didn't open the tag");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.merging.is_empty());
+
+        // Merge both into Tech.
+        app.selected = 0;
+        app.handle_key(key('c'));
+        app.handle_key(key('j'));
+        app.handle_key(key('c'));
+        app.handle_key(key('j'));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(key('y'));
+        assert_eq!(names(&app), vec!["Tech"]);
+        assert!(app.merging.is_empty());
+        assert_eq!(app.status.as_deref(), Some("merged news, rust into Tech"));
+
+        // Marks don't survive leaving the tab, and do nothing elsewhere.
+        app.handle_key(key('c'));
+        app.handle_key(key('1'));
+        assert!(app.merging.is_empty());
+        app.handle_key(key('c'));
+        assert!(app.merging.is_empty());
     }
 
     #[test]

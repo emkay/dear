@@ -61,6 +61,8 @@ pub enum Action {
     /// automatically), and change the sort order.
     ToggleMute,
     CycleSort,
+    /// On the Tags tab: mark / unmark the tag to merge into another.
+    MergeTag,
     MarkAllRead,
     OpenLink,
     Filter,
@@ -70,7 +72,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order shown in documentation.
-    pub const ALL: [Action; 36] = [
+    pub const ALL: [Action; 37] = [
         Action::Up,
         Action::Down,
         Action::Top,
@@ -102,6 +104,7 @@ impl Action {
         Action::ToggleFoldAll,
         Action::ToggleMute,
         Action::CycleSort,
+        Action::MergeTag,
         Action::MarkAllRead,
         Action::OpenLink,
         Action::Filter,
@@ -144,6 +147,7 @@ impl Action {
             ToggleFoldAll => ("toggle-fold-all", &["Z"]),
             ToggleMute => ("toggle-mute", &["i"]),
             CycleSort => ("sort", &["S"]),
+            MergeTag => ("merge-tag", &["c"]),
             MarkAllRead => ("mark-all-read", &["M"]),
             OpenLink => ("open-link", &["o"]),
             Filter => ("filter", &["/"]),

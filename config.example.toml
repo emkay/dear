@@ -36,6 +36,10 @@ line_spacing = 1
 high_contrast = false
 # Leave unset to follow NO_COLOR; true/false overrides it.
 # colors = true
+# Make links in the reader clickable (and copyable from the terminal's
+# menu). Terminals without OSC 8 hyperlinks ignore them; turn this off if
+# yours shows stray characters instead.
+hyperlinks = true
 
 # Colour overrides: names ("light-cyan"), "#rrggbb" or 256-colour indexes.
 # highlight is the selected row's background; the rest are text colours.

@@ -1,5 +1,7 @@
 //! Rendering.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use ratatui::Frame;
@@ -10,8 +12,10 @@ use ratatui::widgets::{
     Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap,
 };
 use regex::Regex;
+use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Action, App, FeedRow, Field, Mode, PanelRow, Prompt, View};
+use crate::app::{Action, App, FeedRow, Field, Hyperlink, Mode, PanelRow, Prompt, View};
+use crate::feed::is_web_url;
 use crate::model::Entry;
 use crate::theme::Theme;
 
@@ -23,6 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
+    app.hyperlinks.clear();
     draw_header(frame, app, header);
     // Borders take two rows.
     app.page_size = usize::from(body.height.saturating_sub(2)).max(1);
@@ -48,6 +53,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     draw_footer(frame, app, footer);
+    // Popups cover the reader; keep links only where they are drawn.
+    if app.mode != Mode::Normal {
+        app.hyperlinks.clear();
+    }
     if matches!(app.mode, Mode::Help { .. }) {
         draw_help(frame, app);
     }
@@ -172,6 +181,14 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             text,
         ),
         (_, Some(s)) => Line::from(s.clone()).style(app.theme.key),
+        (_, None) if !app.merging.is_empty() => Line::from(format!(
+            "merging {}: {} marks more, {} merges into the tag under the cursor, {} cancels",
+            app.merging.join(", "),
+            app.key_hint(Action::MergeTag),
+            app.key_hint(Action::Open),
+            app.key_hint(Action::Back),
+        ))
+        .style(app.theme.key),
         (_, None) => Line::from(footer_hints(app)).style(app.theme.muted),
     };
     frame.render_widget(Paragraph::new(text), area);
@@ -206,6 +223,7 @@ fn footer_hints(app: &App) -> String {
             (&[Down, Up], "move"),
             (&[Open], "open"),
             (&[Edit], "rename"),
+            (&[MergeTag], "merge"),
             (&[ToggleMute], "mute"),
             (&[CycleSort], "sort"),
             (&[MarkAllRead], "mark read"),
@@ -469,6 +487,9 @@ fn draw_tags(frame: &mut Frame, app: &App, area: Rect) {
                 notes.push(format!("removed {}/{}", t.auto.removed, t.auto.applied));
             }
             spans.push(Span::styled(notes.join(" · "), app.theme.muted));
+            if app.merging.contains(&t.summary.name) {
+                spans.push(Span::styled("  marked to merge", app.theme.key.bold()));
+            }
             if t.muted {
                 spans.push(Span::styled("  muted", app.theme.key));
             } else if t.auto.demoted() {
@@ -501,33 +522,38 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
             t.muted,
         ));
     }
-    let mut lines = vec![
-        Line::from(Span::styled(entry.title.clone(), t.title)),
-        Line::from(meta),
+    let mut urls = Vec::new();
+    let mut text = vec![
+        styled_chars(&entry.title, t.title, None),
+        meta.iter()
+            .flat_map(|s| styled_chars(&s.content, s.style, None))
+            .collect(),
     ];
     if let Some(link) = &entry.link {
-        lines.push(Line::from(Span::styled(link.clone(), t.link)));
+        let id = add_url(&mut urls, link);
+        text.push(styled_chars(link, t.link, id));
     }
     if !entry.tags.is_empty() || !entry.suggested.is_empty() {
-        let mut spans: Vec<Span> = entry
+        let mut line: Vec<StyledChar> = entry
             .tags
             .iter()
-            .map(|tag| Span::styled(format!("#{tag} "), t.tag))
+            .flat_map(|tag| styled_chars(&format!("#{tag} "), t.tag, None))
             .collect();
         if !entry.suggested.is_empty() {
-            spans.push(Span::styled(
-                format!(
+            line.extend(styled_chars(
+                &format!(
                     "suggested: {} ({} to review)",
                     entry.suggested.join(", "),
                     app.key_hint(Action::EditTags)
                 ),
                 t.muted,
+                None,
             ));
         }
-        lines.push(Line::from(spans));
+        text.push(line);
     }
-    lines.push(Line::default());
-    lines.extend(body_lines(&reader.text, t, ui.line_spacing));
+    text.push(Vec::new());
+    text.extend(body_chars(&reader.text, t, ui.line_spacing, &mut urls));
 
     let padding = ui.reader_padding;
     // Text, padding on both sides, and the two borders.
@@ -545,61 +571,185 @@ fn draw_reader(frame: &mut Frame, app: &mut App, area: Rect) {
         .borders(Borders::LEFT | Borders::RIGHT)
         .border_style(t.border)
         .padding(Padding::horizontal(padding));
+    // Wrapped here rather than by `Paragraph`, so every row is known: the
+    // scroll limit is exact and links can be made clickable where they are.
+    let inner = block.inner(area);
+    let rows: Vec<&[StyledChar]> = text
+        .iter()
+        .flat_map(|line| wrap(line, usize::from(inner.width.max(1))))
+        .collect();
     // Clamp scrolling so the last line can reach the bottom but not beyond.
-    // Wrapped height is estimated by character width, which is close enough
-    // because html2text already wraps the body to `reader_width`.
-    let inner = usize::from(block.inner(area).width.max(1));
-    let height: usize = lines.iter().map(|l| l.width().div_ceil(inner).max(1)).sum();
-    let max_scroll = height.saturating_sub(usize::from(area.height));
+    let max_scroll = rows.len().saturating_sub(usize::from(inner.height));
     app.scroll = app
         .scroll
         .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((app.scroll, 0))
-            .block(block),
-        area,
-    );
+    let mut lines = Vec::new();
+    for (y, row) in (inner.y..inner.bottom()).zip(rows.iter().skip(usize::from(app.scroll))) {
+        lines.push(row_line(row));
+        let mut x = inner.x;
+        for run in row.chunk_by(|a, b| a.link == b.link) {
+            let w: u16 = run.iter().map(|c| c.width).sum();
+            if let Some(id) = run[0].link {
+                app.hyperlinks.push(Hyperlink {
+                    x,
+                    y,
+                    width: w,
+                    id,
+                    url: urls[id].clone(),
+                });
+            }
+            x += w;
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// `[link text][1]` in html2text's output.
-static LINK_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[[^\[\]]*\]\[\d+\]").expect("valid"));
-/// `[1]: https://...` in the link list at the end.
-static LINK_NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\d+\]: ").expect("valid"));
+/// A character of the reader's text, with its style and the link (an index
+/// into the reader's URLs) it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StyledChar {
+    c: char,
+    width: u16,
+    style: Style,
+    link: Option<usize>,
+}
 
-/// The entry body as styled lines: links and their footnotes in the link
-/// style, and `spacing - 1` blank rows after each line.
-fn body_lines<'a>(text: &'a str, t: &Theme, spacing: u16) -> Vec<Line<'a>> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        out.push(if LINK_NOTE.is_match(line) {
-            Line::from(Span::styled(line, t.link))
-        } else {
-            let mut spans = Vec::new();
-            let mut last = 0;
-            for m in LINK_REF.find_iter(line) {
-                if m.start() > last {
-                    spans.push(Span::styled(&line[last..m.start()], t.text));
-                }
-                spans.push(Span::styled(m.as_str(), t.link));
-                last = m.end();
+fn styled_chars(s: &str, style: Style, link: Option<usize>) -> Vec<StyledChar> {
+    s.chars()
+        .map(|c| StyledChar {
+            c,
+            width: c.width().map_or(0, |w| u16::try_from(w).unwrap_or(0)),
+            style,
+            link,
+        })
+        .collect()
+}
+
+/// Add `url` to the reader's links if the terminal may be handed it: web
+/// links only (they come from feeds), and nothing that could end the
+/// escape sequence early.
+fn add_url(urls: &mut Vec<String>, url: &str) -> Option<usize> {
+    if !is_web_url(url) || !url.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    urls.push(url.to_string());
+    Some(urls.len() - 1)
+}
+
+/// Split `line` into rows at most `width` columns wide: after a space
+/// where possible (a space at the break is dropped), anywhere in a word
+/// longer than a row (which doesn't move to a row of its own first). An
+/// empty line is one empty row.
+fn wrap(line: &[StyledChar], width: usize) -> Vec<&[StyledChar]> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    // Where the row could break: just after its last space.
+    let mut after_space = None;
+    for (i, ch) in line.iter().enumerate() {
+        let w = usize::from(ch.width);
+        if used + w > width && i > start {
+            if ch.c == ' ' {
+                rows.push(&line[start..i]);
+                start = i + 1;
+                used = 0;
+                after_space = None;
+                continue;
             }
-            if last < line.len() || spans.is_empty() {
-                spans.push(Span::styled(&line[last..], t.text));
-            }
-            Line::from(spans)
-        });
-        for _ in 1..spacing {
-            out.push(Line::default());
+            let word_fits = |b: usize| {
+                let word = line[b..].iter().take_while(|c| c.c != ' ');
+                word.map(|c| usize::from(c.width)).sum::<usize>() <= width
+            };
+            let cut = after_space
+                .filter(|&b| b > start && word_fits(b))
+                .unwrap_or(i);
+            rows.push(&line[start..cut]);
+            start = cut;
+            used = line[cut..i].iter().map(|c| usize::from(c.width)).sum();
+            after_space = None;
         }
+        used += w;
+        if ch.c == ' ' {
+            after_space = Some(i + 1);
+        }
+    }
+    if start < line.len() || rows.is_empty() {
+        rows.push(&line[start.min(line.len())..]);
+    }
+    rows
+}
+
+fn row_line(row: &[StyledChar]) -> Line<'static> {
+    Line::from(
+        row.chunk_by(|a, b| a.style == b.style)
+            .map(|run| Span::styled(run.iter().map(|c| c.c).collect::<String>(), run[0].style))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `[link text][1]` in html2text's output (the text may wrap onto the next
+/// line).
+static LINK_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\[\]]*\]\[(\d+)\]").expect("valid"));
+/// `[1]: https://...` in the link list at the end.
+static LINK_NOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(\d+)\]: (.*)$").expect("valid"));
+
+/// The entry body, one `Vec` per line: links and their footnotes in the
+/// link style and linked to their URL (added to `urls`), and `spacing - 1`
+/// blank lines after each line.
+fn body_chars(text: &str, t: &Theme, spacing: u16, urls: &mut Vec<String>) -> Vec<Vec<StyledChar>> {
+    let mut notes = HashMap::new();
+    for line in text.lines() {
+        if let Some(c) = LINK_NOTE.captures(line) {
+            notes.insert(c[1].to_string(), add_url(urls, &c[2]));
+        }
+    }
+    // Byte ranges of link references and the URL each points to.
+    let refs: Vec<(Range<usize>, Option<usize>)> = LINK_REF
+        .captures_iter(text)
+        .map(|c| {
+            let link = notes.get(&c[1]).copied().flatten();
+            (c.get(0).expect("whole match").range(), link)
+        })
+        .collect();
+    let mut refs = refs.iter().peekable();
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let note = LINK_NOTE
+            .captures(line)
+            .map(|c| notes.get(&c[1]).copied().flatten());
+        let line_start = offset;
+        offset += line.len() + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(link) = note {
+            out.push(styled_chars(line, t.link, link));
+        } else {
+            let mut chars = styled_chars(line, t.text, None);
+            for (ch, (i, _)) in chars.iter_mut().zip(line.char_indices()) {
+                let at = line_start + i;
+                while refs.next_if(|(r, _)| r.end <= at).is_some() {}
+                if let Some((r, link)) = refs.peek()
+                    && r.contains(&at)
+                {
+                    ch.style = t.link;
+                    ch.link = *link;
+                }
+            }
+            out.push(chars);
+        }
+        for _ in 1..spacing {
+            out.push(Vec::new());
+        }
+    }
+    // `lines()` doesn't give a last empty line after a final newline.
+    if text.ends_with('\n') {
+        out.truncate(out.len() - usize::from(spacing.max(1)));
     }
     out
 }
 
-/// The tags panel: the entry's tags, suggestions and feed tags. `selected`
-/// out of range (while typing a new tag) highlights nothing.
 fn draw_tags_panel(frame: &mut Frame, app: &App, entry_id: i64, selected: usize) {
     let rows = app.panel_rows(entry_id).unwrap_or_default();
     let title = app
@@ -675,6 +825,10 @@ fn draw_help(frame: &mut Frame, app: &mut App) {
         (&[ToggleFold, ToggleFoldAll], "collapse / expand tag / all"),
         (&[ToggleMute], "mute / unmute tag (Tags tab)"),
         (&[CycleSort], "sort tags (Tags tab)"),
+        (
+            &[MergeTag],
+            "mark tag to merge, then open the target (Tags tab)",
+        ),
         (&[Refresh, RefreshAll], "refresh / refresh all"),
         (&[ToggleRead], "toggle read"),
         (&[MarkAllRead], "mark feed / tag / list read"),
@@ -1048,28 +1202,95 @@ mod tests {
         assert!(rows[one + 2].contains("two"), "{s}");
     }
 
+    /// Runs of `line` with the same style and link, as text.
+    fn runs(line: &[StyledChar]) -> Vec<(String, Style, Option<usize>)> {
+        line.chunk_by(|a, b| (a.style, a.link) == (b.style, b.link))
+            .map(|r| (r.iter().map(|c| c.c).collect(), r[0].style, r[0].link))
+            .collect()
+    }
+
     #[test]
     fn links_and_footnotes_use_the_link_style() {
         let t = Theme::default();
-        let text = "Read [the docs][1] now.\n\n[1]: https://example.com/docs";
-        let lines = body_lines(text, &t, 1);
-        let styled: Vec<(&str, Style)> = lines[0]
-            .spans
-            .iter()
-            .map(|s| (s.content.as_ref(), s.style))
-            .collect();
+        let mut urls = Vec::new();
+        let text = "Read [the docs][1] now, [not\nweb][2].\n\n\
+                    [1]: https://example.com/docs\n[2]: javascript:alert(1)\n";
+        let lines = body_chars(text, &t, 1, &mut urls);
+        assert_eq!(urls, vec!["https://example.com/docs"]);
         assert_eq!(
-            styled,
+            runs(&lines[0]),
             vec![
-                ("Read ", t.text),
-                ("[the docs][1]", t.link),
-                (" now.", t.text)
+                ("Read ".into(), t.text, None),
+                ("[the docs][1]".into(), t.link, Some(0)),
+                (" now, ".into(), t.text, None),
+                ("[not".into(), t.link, None),
             ]
         );
-        assert_eq!(lines[1].spans[0].content, "");
-        assert_eq!(lines[2].spans[0].style, t.link);
+        assert_eq!(
+            runs(&lines[1])[0],
+            ("web][2]".into(), t.link, None),
+            "a reference wrapped onto the next line"
+        );
+        assert!(lines[2].is_empty());
+        assert_eq!(
+            runs(&lines[3]),
+            vec![("[1]: https://example.com/docs".into(), t.link, Some(0))]
+        );
+        assert_eq!(lines.len(), 5, "no extra line for the final newline");
         // Brackets that aren't links are left alone.
-        assert_eq!(body_lines("a [b] c", &t, 1)[0].spans[0].style, t.text);
+        let plain = body_chars("a [b] c", &t, 1, &mut urls);
+        assert_eq!(runs(&plain[0]), vec![("a [b] c".into(), t.text, None)]);
+    }
+
+    #[test]
+    fn wrap_breaks_after_spaces_and_inside_long_words() {
+        let rows = |s: &str, w| -> Vec<String> {
+            let line = styled_chars(s, Style::default(), None);
+            wrap(&line, w)
+                .iter()
+                .map(|r| r.iter().map(|c| c.c).collect())
+                .collect()
+        };
+        assert_eq!(rows("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(rows("one two three", 8), vec!["one two ", "three"]);
+        assert_eq!(rows("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(rows("[1]: abcdefgh", 6), vec!["[1]: a", "bcdefg", "h"]);
+        assert_eq!(rows("ab cdefgh", 4), vec!["ab c", "defg", "h"]);
+        assert_eq!(rows("", 4), vec![""]);
+        assert_eq!(rows("日本語", 4), vec!["日本", "語"], "by display width");
+    }
+
+    #[test]
+    fn long_footnote_urls_are_whole_and_clickable() {
+        let mut config = Config::default();
+        config.ui.reader_width = 30;
+        let mut app = reader_app(config);
+        let url = "https://example.com/a/very/long/path/that/goes/past/the/reader/width";
+        let html = format!("<p>See <a href=\"{url}\">this</a>.</p>");
+        app.reader.as_mut().unwrap().text = app.render_entry(&Entry {
+            content: html,
+            ..app.reader.as_ref().unwrap().entry.clone()
+        });
+        let s = screen_sized(&mut app, 30);
+        let shown: String = s
+            .lines()
+            .map(|l| l.trim_matches(|c| c == ' ' || c == '│'))
+            .collect();
+        assert!(shown.contains(url), "{s}");
+        let links: Vec<_> = app.hyperlinks.iter().filter(|l| l.url == url).collect();
+        let total: u16 = links.iter().map(|l| l.width).sum();
+        // "[this][1]" and "[1]: " plus the URL.
+        assert_eq!(
+            usize::from(total),
+            "[this][1]".len() + "[1]: ".len() + url.len()
+        );
+        assert!(links.len() >= 4, "the URL takes several rows: {links:?}");
+        assert!(links.iter().all(|l| l.width <= 30));
+
+        // Popups cover the links.
+        app.perform(Action::Help).unwrap();
+        screen_sized(&mut app, 30);
+        assert!(app.hyperlinks.is_empty());
     }
 
     #[test]

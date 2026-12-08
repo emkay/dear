@@ -30,6 +30,7 @@ dear keys | plugins | paths
 | `t`                       | entry tags: keep, remove, add       |
 | `/`, `s`                  | filter list, full-text search       |
 | `o`                       | open link in browser                |
+| `c`, then `Enter`         | mark tags, merge them into another  |
 | `?`, `q`                  | all keys, back / quit               |
 
 Every key can be rebound under `[keys]`; `dear keys` lists actions.
@@ -50,8 +51,10 @@ categories, your rules, distinctive words and phrases, article metadata
 (`page-metadata` plugin), and what you tagged before. `t` shows an entry's
 tags: `y` keeps, `n` removes (it won't come back), `a` adds. Tags you keep
 removing, muted tags (`i` on the Tags tab) and new words are only suggested
-(`~N`). Case, hyphens and plurals don't make a different tag ("Video
-Games" is "video game"); use `[tags.aliases]` for other names,
+(`~N`). To merge tags, mark them with `c` on the Tags tab and press
+`Enter` on the tag to keep (renaming a tag onto another merges them too).
+Case, hyphens and plurals don't make a different tag ("Video Games" is
+"video game"); use `[tags.aliases]` for other names,
 `[tags.implies]` to add related tags, and `ignore` to drop some.
 
 ## Docs

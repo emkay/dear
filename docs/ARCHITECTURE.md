@@ -51,7 +51,16 @@ dear is a single binary on a library crate (`src/lib.rs`). The binary
   inputs (filter, search, add tag, rename tag) are all `Mode::Prompt`.
 - **`ui.rs` only reads `App`**, apart from recording the list height for
   paging, the list's scroll offset (so it only scrolls when the cursor
-  would leave the screen) and clamping scroll positions.
+  would leave the screen), clamping scroll positions, and recording where
+  the reader drew its links (`App::hyperlinks`).
+- **Links in the reader are clickable** through OSC 8 terminal hyperlinks
+  (`ui.hyperlinks`). ratatui would count the escape sequences as text, so
+  the reader wraps its own lines (every row and link position is known),
+  and after each frame `tui.rs` writes the link cells again wrapped in
+  OSC 8, with the same text and style, whenever the links or their cells
+  changed; links no longer shown are written plainly. Only `http(s)` URLs
+  of printable ASCII are passed on. html2text is told not to wrap the
+  footnote URLs, so each is one link however long.
 
 ## Modules
 
@@ -196,9 +205,10 @@ Feed tags apply to all of a feed's entries. Entry tags have a `state`:
 and a `source`: `category`, `rule`, `keyword`, `learned`, `page`, `plugin`,
 `implied` or `user`.
 
-Renaming a tag onto another merges them; where an entry has both, the
-stronger decision stays (yours, accepted or rejected, over auto over
-suggested), and a mute carries over. Clearing a tag's name removes it from
+Renaming a tag onto another merges them, and so does marking tags on the
+Tags tab and picking one to merge them into (`Db::merge_tags_into`, one
+transaction); where an entry has both, the stronger decision stays (yours,
+accepted or rejected, over auto over suggested), and a mute carries over. Clearing a tag's name removes it from
 its feeds and rejects it on its entries, so refreshes don't bring it back.
 
 ### Where tags come from

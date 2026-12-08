@@ -985,6 +985,22 @@ impl Db {
         Ok(n)
     }
 
+    /// Merge every tag in `sources` into `target`, as renaming each onto it
+    /// would, in one transaction. Returns how many were merged (sources
+    /// that are gone, or are `target` itself, don't count).
+    pub fn merge_tags_into(&self, sources: &[String], target: &str) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let mut n = 0;
+        for old in sources.iter().filter(|s| *s != target) {
+            if rename_in(&tx, old, Some(target))?.is_some() {
+                n += 1;
+            }
+        }
+        bump_tag_model(&tx)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Every tag in use (by a feed, or on an entry), and muted ones, with
     /// counts over the entries it covers, sorted by name.
     pub fn tag_summaries(&self) -> Result<Vec<TagSummary>> {
@@ -2330,6 +2346,22 @@ mod tests {
         db.set_feed_tags(a.id, &tags(&["Tech"])).unwrap();
         assert!(db.entries_for_tag("rust").unwrap().is_empty());
         assert_eq!(db.rename_tag("rust", Some("x")).unwrap(), 0, "gone");
+    }
+
+    #[test]
+    fn merging_tags_into_one() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add_feed("a", "A").unwrap();
+        let b = db.add_feed("b", "B").unwrap();
+        db.set_feed_tags(a.id, &["ML".into(), "AI".into()]).unwrap();
+        db.set_feed_tags(b.id, &["Machine Learning".into()])
+            .unwrap();
+        let sources = vec!["ML".to_string(), "Machine Learning".into(), "AI".into()];
+        assert_eq!(db.merge_tags_into(&sources, "AI").unwrap(), 2);
+        assert_eq!(tags_of(&db, a.id), vec!["AI"]);
+        assert_eq!(tags_of(&db, b.id), vec!["AI"]);
+        assert_eq!(db.tag_names().unwrap(), vec!["AI"]);
+        assert_eq!(db.merge_tags_into(&sources, "AI").unwrap(), 0, "gone");
     }
 
     #[test]
